@@ -1,0 +1,41 @@
+name: Verify Pandaemon integration
+run-name: Verify ${{ inputs.integration_oid }}
+on:
+  workflow_dispatch:
+    inputs:
+      integration_oid:
+        description: Full integration commit SHA from the Pandaemon board
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Fetch exact public revision without credentials
+        env:
+          OID: ${{ inputs.integration_oid }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$OID" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$OID"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$OID"
+          test -z "$(git status --porcelain)"
+          echo "Testing integration $OID"
+      - name: Rust workspace including process and recovery tests
+        run: cargo test --locked --workspace -- --test-threads=1
+      - name: Mac client
+        run: swift test --package-path mac
+      - name: Confirm integration revision and clean tracked sources
+        env:
+          OID: ${{ inputs.integration_oid }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$OID"
+          git diff --exit-code HEAD --
