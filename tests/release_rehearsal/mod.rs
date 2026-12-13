@@ -372,7 +372,7 @@ fn handover_bad_trial_then_verified_ship_on_same_board() {
     assert!(
         log.canonicalize()
             .unwrap()
-            .starts_with(h.home().join("logs"))
+            .starts_with(h.home().canonicalize().unwrap().join("logs"))
     );
     let diagnostics = fs::read_to_string(&log).unwrap();
     assert!(diagnostics.contains(reason));
