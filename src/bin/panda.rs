@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use pandaemon::{auth, local, protocol::Request, releases};
+use pandaemon::{auth, local, protocol::Request, releases, runtime::GUARDED_FEATURE_OP};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -88,6 +88,9 @@ enum Action {
         title: String,
         #[arg(long)]
         actor: String,
+        /// An original acceptance check. Repeat for additional checks.
+        #[arg(long = "acceptance-check")]
+        acceptance_checks: Vec<String>,
         /// Include a supervised release after integration and passing verification.
         #[arg(long)]
         release: bool,
@@ -487,9 +490,14 @@ fn main() -> Result<()> {
             title,
             actor,
             release,
+            acceptance_checks,
         } => agent(
             &home,
-            json!({"op":"feature","id":id,"title":title,"actor":actor,"release":release}),
+            json!({"op":GUARDED_FEATURE_OP,"id":id,"title":title,"actor":actor,"release":release,
+                "acceptance_checks":acceptance_checks}),
+        )
+        .context(
+            "guarded feature creation requires an updated Pandaemon server (no legacy fallback)",
         )?,
         Action::Add {
             parent,

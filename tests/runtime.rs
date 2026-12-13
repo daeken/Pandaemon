@@ -1,6 +1,9 @@
 //! Process-level bootstrap and attempt-fencing exercises with no provider calls.
 #![cfg(unix)]
-use pandaemon::protocol::{Reply, Request};
+use pandaemon::{
+    protocol::{Reply, Request},
+    runtime::GUARDED_FEATURE_OP,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -20,8 +23,12 @@ struct Server {
     output: BufReader<ChildStdout>,
 }
 impl Server {
-    fn spawn(dir: &TempDir, generation: u64) -> (Child, ChildStdin, BufReader<ChildStdout>) {
-        let mut child = Command::new(SERVER)
+    fn spawn(
+        dir: &TempDir,
+        generation: u64,
+        binary: &std::path::Path,
+    ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+        let mut child = Command::new(binary)
             .current_dir(dir.path())
             .arg("--generation")
             .arg(generation.to_string())
@@ -35,8 +42,11 @@ impl Server {
         (child, input, output)
     }
     fn new() -> Self {
+        Self::with_binary(SERVER.as_ref())
+    }
+    fn with_binary(binary: &std::path::Path) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (child, input, output) = Self::spawn(&dir, 1);
+        let (child, input, output) = Self::spawn(&dir, 1, binary);
         let mut server = Self {
             dir,
             child,
@@ -49,7 +59,7 @@ impl Server {
     fn restart(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        let (child, input, output) = Self::spawn(&self.dir, 2);
+        let (child, input, output) = Self::spawn(&self.dir, 2, SERVER.as_ref());
         self.child = child;
         self.input = input;
         self.output = output;
@@ -458,14 +468,159 @@ fn created(product: &Value) -> Vec<i64> {
 }
 
 #[test]
+#[ignore = "requires an actual pre-guard server via PANDA_LEGACY_SERVER"]
+fn old_server_rejects_guarded_creation_without_board_mutation() {
+    let binary = std::env::var_os("PANDA_LEGACY_SERVER")
+        .expect("set PANDA_LEGACY_SERVER to the old panda-server path");
+    let mut s = Server::with_binary(std::path::Path::new(&binary));
+    let before = s.value(Request::Board);
+    let mut payload = json!({"op":GUARDED_FEATURE_OP,"id":"compat","title":"Requested behavior","actor":"Sera","acceptance_checks":["Observe the behavior"]});
+    assert!(
+        s.error(Request::Agent(payload.clone()))
+            .contains("session required")
+    );
+    assert_eq!(s.value(Request::Board), before);
+    payload["op"] = json!("feature");
+    assert!(
+        s.agent(payload)["feature"].is_number(),
+        "old server actually supports feature creation"
+    );
+}
+
+#[test]
+fn new_server_rejects_unguarded_creation_without_board_mutation() {
+    let mut s = Server::new();
+    let before = s.value(Request::Board);
+    let request = json!({"op":"feature","id":"compat","title":"Requested behavior","actor":"Sera"});
+    assert!(s.error(Request::Agent(request)).contains("updated client"));
+    assert_eq!(s.value(Request::Board), before);
+}
+
+fn scope_checks(ids: &[&str], gap: Option<&str>) -> Value {
+    json!(ids.iter().map(|id| json!({"id":id,
+        "status":if Some(*id) == gap {"gap"} else {"covered"},
+        "evidence": if Some(*id) == gap {"Only a prerequisite is provided"} else {"Direct behavior and a targeted check"}
+    })).collect::<Vec<_>>())
+}
+
+fn audited_checks() -> Value {
+    let mut audited = scope_checks(&["goal", "plan-1"], None);
+    for row in audited.as_array_mut().unwrap() {
+        row["behavior"] = json!({"path":"src/lib.rs","line":1,"excerpt":"result"});
+        row["verification"] = json!({"path":"tests/feature.rs","line":1,"excerpt":"assert"});
+    }
+    audited
+}
+
+#[test]
+fn reduced_feature_cannot_unlock_implementation_or_verification() {
+    let mut s = Server::new();
+    bootstrap(&mut s);
+    let seed = s.agent(
+        json!({"op":GUARDED_FEATURE_OP,"id":"intent","title":"Show the board snapshot total in the Mac app",
+        "actor":"Sera","acceptance_checks":["Observe the total when the list is truncated"]}),
+    );
+    let plan = s.claim(seed["planning"].as_i64().unwrap());
+    let reject = |s: &mut Server, assignment: &Value, result: Value| {
+        s.error(Request::Agent(
+            json!({"op":"deliver","session":session(assignment),"result":result}),
+        ))
+    };
+    assert!(reject(&mut s, &plan, json!({"summary":"no checks"})).contains("acceptance_checks"));
+    let planned = s.deliver(
+        session(&plan),
+        json!({"summary":"plan",
+        "acceptance_checks":["Compare on-screen total to complete snapshot"]}),
+    );
+    let initial = created(&planned);
+    let keys = ["goal", "user-1", "plan-1"];
+    let draft = deliver_simple(
+        &mut s,
+        initial[0],
+        &[&planned],
+        json!({"summary":"Decode total and test decoder",
+        "scope_checks":scope_checks(&keys, Some("goal"))}),
+    );
+    let review = s.claim(initial[1]);
+    assert_inputs(&review, &[&planned, &draft]);
+    assert_eq!(
+        review["feature_criteria"],
+        json!([
+            {"id":"goal","requirement":"Show the board snapshot total in the Mac app"},
+            {"id":"user-1","requirement":"Observe the total when the list is truncated"},
+            {"id":"plan-1","requirement":"Compare on-screen total to complete snapshot"}
+        ])
+    );
+    let covered = scope_checks(&keys, None);
+    for (checks, expected) in [
+        (Value::Null, "missing or invalid scope_checks"),
+        (
+            scope_checks(&["user-1", "plan-1"], None),
+            "every original criterion",
+        ),
+        (
+            scope_checks(&["goal", "goal", "plan-1"], None),
+            "repeated scope check",
+        ),
+        (covered.clone(), "unresolved scope gaps"),
+    ] {
+        assert!(
+            reject(
+                &mut s,
+                &review,
+                json!({"summary":"decoder alone","verdict":"approved","scope_checks":checks})
+            )
+            .contains(expected)
+        );
+    }
+    let rejected = s.deliver(
+        session(&review),
+        json!({"summary":"Must expose the total to the user","verdict":"changes_requested",
+        "scope_checks":scope_checks(&keys, Some("goal"))}),
+    );
+    let next = created(&rejected);
+    let revised = s.claim(next[0]);
+    assert_eq!(revised["feature_criteria"], review["feature_criteria"]);
+    let revised = s.deliver(
+        session(&revised),
+        json!({"summary":"Show total and verify when truncated","scope_checks":covered}),
+    );
+    let approval = deliver_simple(
+        &mut s,
+        next[1],
+        &[&planned, &rejected, &revised],
+        json!({"summary":"approved",
+        "verdict":"approved","scope_checks":covered}),
+    );
+    let execution = created(&approval);
+    let _implementation = deliver_simple(
+        &mut s,
+        execution[0],
+        &[&revised, &approval, &planned],
+        json!({"summary":"decoder only","commit":COMMIT}),
+    );
+    let integration = s.claim(execution[1]);
+    assert!(
+        reject(
+            &mut s,
+            &integration,
+            json!({"summary":"Decoder test passed, but total is not visible","commit":COMMIT,
+        "scope_checks":scope_checks(&keys, Some("goal"))})
+        )
+        .contains("cannot publish an integration")
+    );
+    assert!(s.claim(execution[2]).is_null());
+}
+
+#[test]
 fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     let mut s = Server::new();
     bootstrap(&mut s);
-    let request = json!({"op":"feature","id":"reconcile","title":"Explain waiting operations","actor":"Sera","release":true});
+    let request = json!({"op":GUARDED_FEATURE_OP,"id":"reconcile","title":"Explain waiting operations","actor":"Sera","release":true});
     let seed = s.agent(request.clone());
     let plan = seed["planning"].as_i64().unwrap();
     let other = s
-        .agent(json!({"op":"feature","id":"alerts","title":"Surface lease expiry","actor":"Sera"}));
+        .agent(json!({"op":GUARDED_FEATURE_OP,"id":"alerts","title":"Surface lease expiry","actor":"Sera"}));
     assert_ne!(seed["feature"], other["feature"]);
     let mut conflict = request.clone();
     conflict["release"] = false.into();
@@ -477,16 +632,25 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     let mut forged = request.clone();
     forged["session"] = assignment["session"].clone();
     assert!(s.error(Request::Agent(forged)).contains("worker cannot"));
-    let planned = s.deliver(session(&assignment), json!({"summary":"testable plan"}));
+    let checks = scope_checks(&["goal", "plan-1"], None);
+    let planned = s.deliver(
+        session(&assignment),
+        json!({"summary":"testable plan","acceptance_checks":["Check behavior with fixtures"]}),
+    );
     let initial = created(&planned);
     assert_eq!(initial.len(), 2);
     assert!(s.claim(initial[1]).is_null());
-    let draft = deliver_simple(&mut s, initial[0], &[&planned], json!({"summary":"draft"}));
+    let draft = deliver_simple(
+        &mut s,
+        initial[0],
+        &[&planned],
+        json!({"summary":"draft","scope_checks":checks}),
+    );
     let review = deliver_simple(
         &mut s,
         initial[1],
-        &[&draft],
-        json!({"summary":"missing case","verdict":"changes_requested"}),
+        &[&planned, &draft],
+        json!({"summary":"missing case","verdict":"changes_requested","scope_checks":scope_checks(&["goal", "plan-1"], Some("plan-1"))}),
     );
     assert_eq!(review["name"], "review");
     let followup = created(&review);
@@ -496,15 +660,15 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     let revision = deliver_simple(
         &mut s,
         followup[0],
-        &[&review, &draft],
-        json!({"summary":"complete replacement"}),
+        &[&review, &draft, &planned],
+        json!({"summary":"complete replacement","scope_checks":checks}),
     );
     s.restart();
     let yes = deliver_simple(
         &mut s,
         followup[1],
-        &[&review, &revision],
-        json!({"summary":"accepted","verdict":"approved"}),
+        &[&review, &revision, &planned],
+        json!({"summary":"accepted","verdict":"approved","scope_checks":checks}),
     );
     let steps = created(&yes);
     assert_eq!(steps.len(), 4);
@@ -515,22 +679,22 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     let implementation = deliver_simple(
         &mut s,
         steps[0],
-        &[&revision, &yes],
+        &[&revision, &yes, &planned],
         json!({"summary":"changed","commit":COMMIT}),
     );
     let integration = deliver_simple(
         &mut s,
         steps[1],
-        &[&implementation, &yes],
-        json!({"summary":"combined","commit":COMMIT}),
+        &[&implementation, &yes, &planned, &revision],
+        json!({"summary":"combined","commit":COMMIT,"scope_checks":audited_checks()}),
     );
     let verification = deliver_simple(
         &mut s,
         steps[2],
-        &[&integration, &revision, &yes],
+        &[&integration, &revision, &yes, &planned],
         json!({"summary":"checked","verdict":"passed","commit":COMMIT}),
     );
-    assert_inputs(&s.claim(steps[3]), &[&integration, &verification]);
+    assert_inputs(&s.claim(steps[3]), &[&integration, &verification, &planned]);
     assert_eq!(s.agent(request), seed);
 
     // A separate feature may pass the first review and stop after verification.
@@ -538,24 +702,24 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
         &mut s,
         other["planning"].as_i64().unwrap(),
         &[],
-        json!({"summary":"second plan"}),
+        json!({"summary":"second plan","acceptance_checks":["Check notifications"]}),
     );
     let ids = created(&plan);
     let spec = deliver_simple(
         &mut s,
         ids[0],
         &[&plan],
-        json!({"summary":"second specification"}),
+        json!({"summary":"second specification","scope_checks":checks}),
     );
     let yes = deliver_simple(
         &mut s,
         ids[1],
-        &[&spec],
-        json!({"summary":"approved directly","verdict":"approved"}),
+        &[&spec, &plan],
+        json!({"summary":"approved directly","verdict":"approved","scope_checks":checks}),
     );
     let steps = created(&yes);
     assert_eq!(steps.len(), 3);
-    assert_inputs(&s.claim(steps[0]), &[&spec, &yes]);
+    assert_inputs(&s.claim(steps[0]), &[&spec, &yes, &plan]);
 }
 
 fn ask(s: &mut Server, id: i64, message: &str) -> Value {
@@ -669,44 +833,45 @@ fn closed_card_ask_uses_pinned_review_and_exact_downstream_check() {
     assert!(successor["revision"].as_i64() > spec["revision"].as_i64());
 
     // A different feature has a valid verification and the same combined SHA.
-    let other =
-        s.agent(json!({"op":"feature","id":"unrelated","title":"Unrelated work","actor":"Sera"}));
+    let other = s.agent(
+        json!({"op":GUARDED_FEATURE_OP,"id":"unrelated","title":"Unrelated work","actor":"Sera"}),
+    );
     let plan = deliver_simple(
         &mut s,
         other["planning"].as_i64().unwrap(),
         &[],
-        json!({"summary":"Other plan"}),
+        json!({"summary":"Other plan","acceptance_checks":["Check the unrelated outcome"]}),
     );
     let steps = created(&plan);
     let other_spec = deliver_simple(
         &mut s,
         steps[0],
         &[&plan],
-        json!({"summary":"Other definition"}),
+        json!({"summary":"Other definition","scope_checks":scope_checks(&["goal","plan-1"], None)}),
     );
     let other_review = deliver_simple(
         &mut s,
         steps[1],
-        &[&other_spec],
-        json!({"summary":"Other approval","verdict":"approved"}),
+        &[&other_spec, &plan],
+        json!({"summary":"Other approval","verdict":"approved","scope_checks":scope_checks(&["goal","plan-1"], None)}),
     );
     let steps = created(&other_review);
     let other_impl = deliver_simple(
         &mut s,
         steps[0],
-        &[&other_spec, &other_review],
+        &[&other_spec, &other_review, &plan],
         json!({"summary":"Other implementation","commit":COMMIT}),
     );
     let other_build = deliver_simple(
         &mut s,
         steps[1],
-        &[&other_impl, &other_review],
-        json!({"summary":"Other integration","commit":WRONG_COMMIT}),
+        &[&other_impl, &other_spec, &other_review, &plan],
+        json!({"summary":"Other integration","commit":WRONG_COMMIT,"scope_checks":audited_checks()}),
     );
     deliver_simple(
         &mut s,
         steps[2],
-        &[&other_build, &other_spec, &other_review],
+        &[&other_build, &other_spec, &other_review, &plan],
         json!({"summary":"Unrelated verification","commit":WRONG_COMMIT,"verdict":"passed"}),
     );
 

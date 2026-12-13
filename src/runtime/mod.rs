@@ -5,6 +5,8 @@ pub mod answers;
 mod feature;
 mod plan;
 pub mod recovery;
+pub(crate) mod scope;
+pub use scope::CREATE_OP as GUARDED_FEATURE_OP;
 
 use anyhow::{Context, Result, bail, ensure};
 use panda_board::{Attribution, Board, Claim, Column, Edit, Pause};
@@ -180,7 +182,9 @@ fn claim(
                 .collect();
             context.reverse();
             feature::check_pair(&task, &inputs)?;
+            let feature_criteria = feature::contract(&task, &inputs)?;
             let snapshot = json!({"skill":skill, "job":task, "card":card, "inputs":inputs,
+                "feature_criteria":feature_criteria,
                 "model":"gpt-6.1-terra","effort":"xhigh","generation":lease.generation});
             db.execute("DELETE FROM runtime_sessions WHERE card_id=?1", [card.id])?;
             db.execute(
@@ -255,6 +259,7 @@ fn finish(
             "evidence does not match integrated commit"
         );
     }
+    feature::check_delivery(&job, snapshot, &mut result, verdict)?;
     match job.key.as_str() {
         "challenge" => ensure!(
             verdict == "changes_requested",
@@ -303,7 +308,11 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let db = database()?;
     let op = msg["op"].as_str().context("operation required")?;
-    if op == "feature" {
+    ensure!(
+        op != "feature",
+        "guarded feature creation requires a matching updated client"
+    );
+    if op == GUARDED_FEATURE_OP {
         ensure!(
             msg.get("session").is_none(),
             "worker cannot start a project feature"
