@@ -63,6 +63,22 @@ impl Drop for Server {
 fn root(value: &Value) -> &Value {
     &value["cards"][0]
 }
+fn assert_total(value: &Value, expected: usize) {
+    let total = value["total_cards"]
+        .as_u64()
+        .expect("total_cards must be a nonnegative integer") as usize;
+    let cards = value["cards"].as_array().unwrap();
+    let truncated = value["truncated"].as_u64().unwrap() as usize;
+    assert_eq!(total, expected);
+    assert_eq!(total, cards.len() + truncated);
+}
+
+// Representative old Board consumer: serde ignores the new field by default.
+#[derive(serde::Deserialize)]
+struct OldBoard {
+    cards: Vec<Card>,
+    truncated: usize,
+}
 
 #[test]
 fn counts_include_children_omitted_by_truncation_and_survive_restart() -> anyhow::Result<()> {
@@ -79,10 +95,33 @@ fn counts_include_children_omitted_by_truncation_and_survive_restart() -> anyhow
         })
         .collect();
     board.seed_graph(&children, &[], &actor)?;
+    let expected = board.cards()?;
     drop(board);
     let mut server = Server::start(dir.path());
     let response = server.board();
     assert!(response["truncated"].as_u64().unwrap() > 0);
+    assert_total(&response, expected.len());
+    let returned = response["cards"].as_array().unwrap();
+    let mut bytes = 0;
+    let prefix = expected
+        .iter()
+        .take_while(|card| {
+            // Card-level fields plus fixed derived values for this fixture. For the
+            // actual budget use the wire values, then check the next one cannot fit.
+            returned.iter().any(|item| item["id"] == card.id)
+        })
+        .count();
+    assert_eq!(prefix, returned.len());
+    for (item, card) in returned.iter().zip(&expected) {
+        let parsed: Card = serde_json::from_value(item.clone())?;
+        assert_eq!(&parsed, card);
+        bytes += serde_json::to_vec(item)?.len() + 1;
+    }
+    assert!(bytes <= 384_000);
+    assert_eq!(
+        response["truncated"].as_u64().unwrap() as usize,
+        expected.len() - prefix
+    );
     assert_eq!(root(&response)["completed_children"], 0);
     assert_eq!(root(&response)["total_children"], children.len());
     // An existing client that only understands the old shape still parses it.
@@ -92,6 +131,53 @@ fn counts_include_children_omitted_by_truncation_and_survive_restart() -> anyhow
     let mut server = Server::start(dir.path());
     let after = server.board();
     assert_eq!(root(&after)["total_children"], children.len());
+    assert_total(&after, expected.len());
+    assert_eq!(after["cards"], response["cards"]);
+    Ok(())
+}
+
+#[test]
+fn fresh_and_full_wire_snapshots_include_all_columns_and_roots() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let mut server = Server::start(dir.path());
+    let fresh = server.board();
+    assert_total(&fresh, 1);
+    assert_eq!(fresh["truncated"], 0);
+    assert_eq!(root(&fresh)["id"], 1);
+    assert_eq!(root(&fresh)["title"], "Pandaemon");
+    drop(server);
+
+    let mut board = Board::open(dir.path().join("board.sqlite"))?;
+    let actor = Attribution::new("test");
+    let idea = board.create_card(1, "Idea", Column::Ideas, &actor)?;
+    let done = board.create_card(1, "Done", Column::Backlog, &actor)?;
+    let claim = board.claim(done.id, "test", 1, 60)?;
+    board.complete(&claim, 2)?;
+    board.create_card(1, "Backlog", Column::Backlog, &actor)?;
+    board.create_project("Other root", &actor)?;
+    let expected = board.cards()?;
+    drop(board);
+    let mut server = Server::start(dir.path());
+    let response = server.board();
+    assert_total(&response, 5);
+    assert_eq!(response["truncated"], 0);
+    assert_eq!(root(&response)["total_children"], 2);
+    assert_eq!(root(&response)["completed_children"], 1);
+    assert_eq!(root(&response)["paused"], false);
+    assert!(root(&response)["reasons"].is_array());
+    let old: OldBoard = serde_json::from_value(response.clone())?;
+    assert_eq!(old.truncated, 0);
+    assert_eq!(old.cards, expected);
+    assert!(
+        old.cards
+            .iter()
+            .any(|c| c.id == idea.id && c.column == Column::Ideas)
+    );
+    assert!(
+        old.cards
+            .iter()
+            .any(|c| c.id == done.id && c.column == Column::Done)
+    );
     Ok(())
 }
 
@@ -136,6 +222,7 @@ fn returned_parent_links_and_counts_are_coherent_during_reparenting() -> anyhow:
     for _ in 0..100 {
         let response = server.board();
         assert_eq!(response["truncated"], 0);
+        assert_total(&response, 4);
         let cards = response["cards"].as_array().unwrap();
         for parent in cards {
             let direct: Vec<_> = cards
