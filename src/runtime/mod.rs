@@ -2,6 +2,7 @@
 //! the worker once. Only its digest is stored. No caller-supplied card, worker,
 //! model or generation participates in authorization after the claim.
 pub mod answers;
+mod case_evidence;
 mod feature;
 pub use feature::verification_outcome;
 mod plan;
@@ -317,8 +318,11 @@ fn finish(
             verdict == "passed",
             "verification requires passed or failed"
         ),
-        "plan" => result["created_cards"] = json!(plan::materialize(board, lease.card_id)?),
         _ => {}
+    }
+    case_evidence::check_delivery(board, &lease.inputs, &job.kind, output, &result)?;
+    if job.key == "plan" {
+        result["created_cards"] = json!(plan::materialize(board, lease.card_id)?);
     }
     if let Some(flow) = &job.feature
         && let Some(ids) = feature::advance(board, lease, &job, flow, verdict)?
