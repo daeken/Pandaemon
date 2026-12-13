@@ -1,5 +1,5 @@
 name: Verify Pandaemon integration
-run-name: Verify ${{ inputs.integration_oid }}
+run-name: Verify ${{ inputs.integration_oid }} ${{ inputs.correlation }}
 on:
   workflow_dispatch:
     inputs:
@@ -7,31 +7,50 @@ on:
         description: Full integration commit SHA from the Pandaemon board
         type: string
         required: true
+      candidate_branch:
+        description: Full immutable candidate ref (refs/heads/pandaemon/candidate/<oid>)
+        type: string
+        required: true
+      correlation:
+        description: Controller-generated unique dispatch identifier
+        type: string
+        required: true
 
 permissions: {}
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main'
+    name: Verify ${{ matrix.suite }}
+    if: github.repository == 'daeken/Pandaemon' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [Rust, Swift]
     runs-on: macos-15
     timeout-minutes: 25
     steps:
       - name: Fetch exact public revision without credentials
         env:
           OID: ${{ inputs.integration_oid }}
+          BRANCH: ${{ inputs.candidate_branch }}
+          CORRELATION: ${{ inputs.correlation }}
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           [[ "$OID" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CORRELATION" =~ ^[0-9a-f]{32}$ ]]
+          test "$BRANCH" = "refs/heads/pandaemon/candidate/$OID"
           git init -q
-          git fetch --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$OID"
-          git checkout --detach FETCH_HEAD
+          git -c credential.helper= fetch --no-tags --depth=1 https://github.com/daeken/Pandaemon.git "$BRANCH"
+          test "$(git rev-parse FETCH_HEAD)" = "$OID"
+          git checkout --detach "$OID"
           test "$(git rev-parse HEAD)" = "$OID"
           test -z "$(git status --porcelain)"
-          echo "Testing integration $OID"
       - name: Rust workspace including process and recovery tests
+        if: matrix.suite == 'Rust'
         run: cargo test --locked --workspace -- --test-threads=1
       - name: Mac client
+        if: matrix.suite == 'Swift'
         run: swift test --package-path mac
       - name: Confirm integration revision and clean tracked sources
         env:
@@ -39,3 +58,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$OID"
           git diff --exit-code HEAD --
+
+  receipt:
+    # This job's identity/status comes from GitHub, not from candidate output.
+    # It runs on a fresh VM that never checks out or executes the candidate.
+    name: Receipt ${{ inputs.integration_oid }} ${{ inputs.correlation }}
+    if: github.repository == 'daeken/Pandaemon' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Confirm trusted verification completed for ${{ inputs.candidate_branch }}
+        run: 'true'

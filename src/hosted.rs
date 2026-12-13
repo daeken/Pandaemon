@@ -1,0 +1,1185 @@
+//! Exact-commit verification on the approved GitHub-hosted macOS workflow.
+//!
+//! The caller owns a trusted, persistent journal directory. No candidate code
+//! runs in this process. Only the controller's already authenticated `gh` is
+//! used; never read credentials or use candidate logs/artifacts as evidence.
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fmt, fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const REPO: &str = "daeken/Pandaemon";
+const REPO_API: &str = "repos/daeken/Pandaemon";
+const WORKFLOW_FILE: &str = "verify-integration.yml";
+const WORKFLOW_PATH: &str = ".github/workflows/verify-integration.yml";
+const WORKFLOW_NAME: &str = "Verify Pandaemon integration";
+const WORKFLOW_BYTES: &[u8] = include_bytes!("../.github/workflows/verify-integration.yml");
+const CANDIDATE_PREFIX: &str = "refs/heads/pandaemon/candidate/";
+const DEADLINE: Duration = Duration::from_secs(45 * 60);
+const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+const POLL: Duration = Duration::from_secs(10);
+const MAX_JSON: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct HostedRequest<'a> {
+    /// Controller-owned directory (outside all candidate worktrees), persisted
+    /// across invocations. Use the same directory to resume this SHA.
+    pub state_dir: &'a Path,
+    pub integration_oid: &'a str,
+    /// Full immutable ref: `refs/heads/pandaemon/candidate/<integration_oid>`.
+    pub candidate_branch: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReceipt {
+    pub integration_oid: String,
+    pub candidate_branch: String,
+    pub correlation: String,
+    pub run_id: u64,
+    pub run_attempt: u64,
+    /// Exact commit on trusted main from which GitHub loaded the workflow.
+    pub workflow_sha: String,
+}
+
+impl HostedReceipt {
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/{REPO}/actions/runs/{}/attempts/{}",
+            self.run_id, self.run_attempt
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostedError {
+    InvalidRequest,
+    State,
+    Busy,
+    Unavailable,
+    UntrustedWorkflow,
+    WorkflowHeadChanged,
+    InvalidReceipt,
+    TestFailed,
+    TimedOut,
+    Interrupted,
+}
+
+impl fmt::Display for HostedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRequest => "invalid hosted verification candidate SHA or ref",
+            Self::State => "cannot safely access hosted verification state",
+            Self::Busy => "another controller owns this hosted verification",
+            Self::Unavailable => "GitHub Actions controller API unavailable",
+            Self::UntrustedWorkflow => "approved workflow is not active on trusted GitHub main",
+            Self::WorkflowHeadChanged => "correlated GitHub Actions run loaded a different main SHA than the approved workflow snapshot",
+            Self::InvalidReceipt => "GitHub Actions run does not match the trusted verification receipt",
+            Self::TestFailed => "matched GitHub Actions verification did not succeed",
+            Self::TimedOut => "hosted verification deadline exceeded; dispatch was not retried",
+            Self::Interrupted => "hosted verification interrupted by controller heartbeat",
+        })
+    }
+}
+
+impl std::error::Error for HostedError {}
+
+type Result<T> = std::result::Result<T, HostedError>;
+
+/// Dispatch at most once per journal, then discover/poll only. A failed or
+/// lost dispatch response is indeterminate; even a crash between journaling
+/// and sending the POST must not authorize another POST. Keep the journal.
+/// Heartbeat errors suspend observation without losing the dispatch identity.
+pub fn verify(
+    request: &HostedRequest<'_>,
+    heartbeat: impl FnMut() -> anyhow::Result<()>,
+) -> Result<HostedReceipt> {
+    run(request, &mut Gh, heartbeat)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Journal {
+    integration_oid: String,
+    candidate_branch: String,
+    correlation: String,
+    workflow_sha: String,
+    workflow_id: u64,
+    expires: u64,
+    run_id: Option<u64>,
+    observed_workflow_sha: Option<String>,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Outcome {
+    Passed,
+    Failed,
+    Invalid,
+    WorkflowHeadChanged,
+    Expired,
+}
+
+impl Journal {
+    fn receipt(&self) -> Result<HostedReceipt> {
+        Ok(HostedReceipt {
+            integration_oid: self.integration_oid.clone(),
+            candidate_branch: self.candidate_branch.clone(),
+            correlation: self.correlation.clone(),
+            workflow_sha: self.workflow_sha.clone(),
+            run_id: self.run_id.ok_or(HostedError::State)?,
+            run_attempt: 1,
+        })
+    }
+
+    fn title(&self) -> String {
+        format!("Verify {} {}", self.integration_oid, self.correlation)
+    }
+}
+
+fn hex_string(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn run(
+    request: &HostedRequest<'_>,
+    api: &mut impl Api,
+    mut heartbeat: impl FnMut() -> anyhow::Result<()>,
+) -> Result<HostedReceipt> {
+    if !hex_string(request.integration_oid, 40)
+        || request.candidate_branch.strip_prefix(CANDIDATE_PREFIX) != Some(request.integration_oid)
+    {
+        return Err(HostedError::InvalidRequest);
+    }
+    let state_io = |_| HostedError::State;
+    fs::create_dir_all(request.state_dir).map_err(state_io)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(
+            request
+                .state_dir
+                .join(format!("{}.lock", request.integration_oid)),
+        )
+        .map_err(state_io)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(HostedError::Busy),
+        Err(_) => return Err(HostedError::State),
+    }
+    let path = request
+        .state_dir
+        .join(format!("{}.json", request.integration_oid));
+    let now = api.now()?;
+    let mut budget = Budget {
+        until: Instant::now() + DEADLINE,
+        heartbeat: &mut heartbeat,
+        last: None,
+    };
+    let mut journal = match fs::File::open(&path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(8193).read_to_end(&mut bytes).map_err(state_io)?;
+            if bytes.len() > 8192 {
+                return Err(HostedError::State);
+            }
+            let journal: Journal =
+                serde_json::from_slice(&bytes).map_err(|_| HostedError::State)?;
+            if journal.integration_oid != request.integration_oid
+                || journal.candidate_branch != request.candidate_branch
+                || !hex_string(&journal.workflow_sha, 40)
+                || !hex_string(&journal.correlation, 32)
+                || journal.workflow_id == 0
+                || journal.run_id == Some(0)
+            {
+                return Err(HostedError::State);
+            }
+            journal
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (workflow_id, workflow_sha) = preflight(api, &mut budget)?;
+            let mut nonce = [0; 16];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+                .map_err(|_| HostedError::Unavailable)?;
+            let journal = Journal {
+                integration_oid: request.integration_oid.into(),
+                candidate_branch: request.candidate_branch.into(),
+                correlation: hex::encode(nonce),
+                workflow_sha,
+                workflow_id,
+                expires: now + DEADLINE.as_secs(),
+                run_id: None,
+                observed_workflow_sha: None,
+                outcome: None,
+            };
+            // This record is a dispatch intent, not proof that POST succeeded.
+            // After it exists no observer (even after a crash) may redispatch.
+            budget.pulse()?;
+            save(&path, &journal)?;
+            let target = format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}/dispatches");
+            match api.call(&target, Some(&journal), &mut budget) {
+                Ok(_) | Err(HostedError::Unavailable) => {}
+                Err(e) => return Err(e),
+            }
+            journal
+        }
+        Err(_) => return Err(HostedError::State),
+    };
+    if let Some(outcome) = journal.outcome {
+        return match outcome {
+            Outcome::Passed => journal.receipt(),
+            Outcome::Failed => Err(HostedError::TestFailed),
+            Outcome::Invalid => Err(HostedError::InvalidReceipt),
+            Outcome::WorkflowHeadChanged => Err(HostedError::WorkflowHeadChanged),
+            Outcome::Expired => Err(HostedError::TimedOut),
+        };
+    }
+    let remaining = journal.expires.saturating_sub(api.now()?);
+    budget.until = budget
+        .until
+        .min(Instant::now() + Duration::from_secs(remaining.min(DEADLINE.as_secs())));
+    let result = observe(api, &mut budget, &path, &mut journal);
+    journal.outcome = match &result {
+        Ok(_) => Some(Outcome::Passed),
+        Err(HostedError::TestFailed) => Some(Outcome::Failed),
+        Err(HostedError::InvalidReceipt) => Some(Outcome::Invalid),
+        Err(HostedError::WorkflowHeadChanged) => Some(Outcome::WorkflowHeadChanged),
+        Err(HostedError::TimedOut) => Some(Outcome::Expired),
+        _ => None,
+    };
+    if journal.outcome.is_some() {
+        save(&path, &journal)?;
+    }
+    result
+}
+
+fn save(path: &Path, journal: &Journal) -> Result<()> {
+    let state_io = |_| HostedError::State;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(state_io)?;
+    serde_json::to_writer(&mut temp, journal).map_err(|_| HostedError::State)?;
+    temp.flush().map_err(state_io)?;
+    temp.as_file().sync_all().map_err(state_io)?;
+    temp.persist(path).map_err(|_| HostedError::State)?;
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(state_io)
+}
+
+struct Budget<'a> {
+    until: Instant,
+    heartbeat: &'a mut dyn FnMut() -> anyhow::Result<()>,
+    last: Option<Instant>,
+}
+
+impl Budget<'_> {
+    fn pulse(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if now >= self.until {
+            return Err(HostedError::TimedOut);
+        }
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            (self.heartbeat)().map_err(|_| HostedError::Interrupted)?;
+            self.last = Some(now);
+        }
+        Ok(())
+    }
+}
+
+trait Api {
+    fn now(&self) -> Result<u64>;
+    fn wait(&mut self, budget: &mut Budget<'_>) -> Result<()>;
+    fn call(
+        &mut self,
+        target: &str,
+        dispatch: Option<&Journal>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Vec<u8>>;
+}
+
+fn get<T: DeserializeOwned>(
+    api: &mut impl Api,
+    target: &str,
+    budget: &mut Budget<'_>,
+    malformed: HostedError,
+) -> Result<T> {
+    let bytes = api.call(target, None, budget)?;
+    serde_json::from_slice(&bytes).map_err(|_| malformed)
+}
+
+#[derive(Deserialize)]
+struct Repo {
+    full_name: String,
+    private: bool,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    #[serde(rename = "ref")]
+    name: String,
+    object: CommitObject,
+}
+
+#[derive(Deserialize)]
+struct CommitObject {
+    sha: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct Content {
+    path: String,
+    encoding: String,
+    content: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct Workflow {
+    id: u64,
+    path: String,
+    name: String,
+    state: String,
+}
+
+fn get_main(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<String> {
+    let main: Reference = get(
+        api,
+        &format!("{REPO_API}/git/ref/heads/main"),
+        budget,
+        HostedError::UntrustedWorkflow,
+    )?;
+    if main.name != "refs/heads/main"
+        || main.object.kind != "commit"
+        || !hex_string(&main.object.sha, 40)
+    {
+        return Err(HostedError::UntrustedWorkflow);
+    }
+    Ok(main.object.sha)
+}
+
+fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String)> {
+    let error = HostedError::UntrustedWorkflow;
+    let repo: Repo = get(api, REPO_API, budget, error)?;
+    if repo.full_name != REPO || repo.private {
+        return Err(error);
+    }
+    let main = get_main(api, budget)?;
+    let content: Content = get(
+        api,
+        &format!("{REPO_API}/contents/{WORKFLOW_PATH}?ref={main}"),
+        budget,
+        error,
+    )?;
+    if content.path != WORKFLOW_PATH || content.kind != "file" || content.encoding != "base64" {
+        return Err(error);
+    }
+    let compact: String = content.content.lines().collect();
+    let bytes = STANDARD.decode(compact).map_err(|_| error)?;
+    if Sha256::digest(&bytes) != Sha256::digest(WORKFLOW_BYTES) {
+        return Err(error);
+    }
+    let workflow: Workflow = get(
+        api,
+        &format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}"),
+        budget,
+        error,
+    )?;
+    if workflow.id == 0
+        || workflow.path != WORKFLOW_PATH
+        || workflow.name != WORKFLOW_NAME
+        || workflow.state != "active"
+    {
+        return Err(error);
+    }
+    // workflow_dispatch only accepts a branch/tag name. Refuse a known move
+    // before dispatch, and require the same validated head SHA in the receipt
+    // to catch a race after this check.
+    if get_main(api, budget)? != main {
+        return Err(error);
+    }
+    Ok((workflow.id, main))
+}
+
+#[derive(Deserialize)]
+struct Runs {
+    workflow_runs: Vec<ListedRun>,
+}
+
+#[derive(Deserialize)]
+struct ListedRun {
+    id: u64,
+    display_title: String,
+}
+
+#[derive(Deserialize)]
+struct Run {
+    id: u64,
+    workflow_id: u64,
+    repository: Repo,
+    head_repository: Repo,
+    path: String,
+    event: String,
+    head_branch: String,
+    head_sha: String,
+    display_title: String,
+    run_attempt: u64,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Jobs {
+    total_count: usize,
+    jobs: Vec<Job>,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    id: u64,
+    run_id: u64,
+    run_attempt: u64,
+    name: String,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+fn observe(
+    api: &mut impl Api,
+    budget: &mut Budget<'_>,
+    path: &Path,
+    journal: &mut Journal,
+) -> Result<HostedReceipt> {
+    loop {
+        budget.pulse()?;
+        if api.now()? >= journal.expires {
+            return Err(HostedError::TimedOut);
+        }
+        match observe_once(api, budget, path, journal) {
+            Ok(Some(receipt)) => {
+                budget.pulse()?;
+                if api.now()? >= journal.expires {
+                    return Err(HostedError::TimedOut);
+                }
+                return Ok(receipt);
+            }
+            Ok(None) | Err(HostedError::Unavailable) => api.wait(budget)?,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn observe_once(
+    api: &mut impl Api,
+    budget: &mut Budget<'_>,
+    path: &Path,
+    journal: &mut Journal,
+) -> Result<Option<HostedReceipt>> {
+    let error = HostedError::InvalidReceipt;
+    let id = match journal.run_id {
+        Some(id) => id,
+        None => {
+            let Some(id) = discover(api, budget, journal)? else {
+                return Ok(None);
+            };
+            id
+        }
+    };
+    let endpoint = format!("{REPO_API}/actions/runs/{id}");
+    let run: Run = get(api, &endpoint, budget, error)?;
+    if run.id != id
+        || run.id == 0
+        || run.workflow_id != journal.workflow_id
+        || run.repository.full_name != REPO
+        || run.repository.private
+        || run.head_repository.full_name != REPO
+        || run.head_repository.private
+        || !matches!(
+            run.path.as_str(),
+            WORKFLOW_PATH
+                | ".github/workflows/verify-integration.yml@main"
+                | ".github/workflows/verify-integration.yml@refs/heads/main"
+        )
+        || run.event != "workflow_dispatch"
+        || run.head_branch != "main"
+        || !hex_string(&run.head_sha, 40)
+        || run.display_title != journal.title()
+        || run.run_attempt != 1
+    {
+        return Err(error);
+    }
+    if run.head_sha != journal.workflow_sha {
+        // Store the correlated run and both workflow SHAs together with the
+        // terminal reason. Neither SHA is substituted for the candidate SHA.
+        journal.run_id = Some(id);
+        journal.observed_workflow_sha = Some(run.head_sha);
+        return Err(HostedError::WorkflowHeadChanged);
+    }
+    if journal.run_id.is_none() {
+        journal.run_id = Some(id);
+        save(path, journal)?;
+    }
+    if run.status != "completed" {
+        return Ok(None);
+    }
+    match run.conclusion.as_deref() {
+        Some("success") => {}
+        Some(
+            "failure" | "cancelled" | "timed_out" | "action_required" | "neutral" | "skipped"
+            | "stale" | "startup_failure",
+        ) => return Err(HostedError::TestFailed),
+        _ => return Err(error),
+    }
+    let jobs: Jobs = get(
+        api,
+        &format!("{endpoint}/attempts/1/jobs?per_page=100"),
+        budget,
+        error,
+    )?;
+    validate_jobs(jobs, journal, id)?;
+    Ok(Some(journal.receipt()?))
+}
+
+fn discovery_start(journal: &Journal) -> Result<String> {
+    // Filter old runs out of GitHub's 1000-result search window. Include an
+    // extra day so modest clock skew cannot hide this dispatch.
+    let since = journal.expires.saturating_sub(DEADLINE.as_secs() + 86_400);
+    let timestamp = libc::time_t::try_from(since).map_err(|_| HostedError::State)?;
+    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid; gmtime_r initializes utc on success.
+    let utc = unsafe {
+        if libc::gmtime_r(&timestamp, utc.as_mut_ptr()).is_null() {
+            return Err(HostedError::State);
+        }
+        utc.assume_init()
+    };
+    Ok(format!(
+        "{:04}-{:02}-{:02}",
+        i64::from(utc.tm_year) + 1900,
+        utc.tm_mon + 1,
+        utc.tm_mday
+    ))
+}
+
+fn discover(api: &mut impl Api, budget: &mut Budget<'_>, journal: &Journal) -> Result<Option<u64>> {
+    // The random run title is the dispatch key; never pick the latest run or
+    // match solely on the workflow execution SHA (which is main, not the candidate).
+    let title = journal.title();
+    let mut found = None;
+    let since = discovery_start(journal)?;
+    for page in 1..=10 {
+        let target = format!(
+            "{REPO_API}/actions/workflows/{}/runs?event=workflow_dispatch&branch=main&created=%3E%3D{since}&per_page=100&page={page}",
+            journal.workflow_id
+        );
+        let runs: Runs = get(api, &target, budget, HostedError::InvalidReceipt)?;
+        let len = runs.workflow_runs.len();
+        for run in runs.workflow_runs {
+            if run.display_title == title
+                && (run.id == 0
+                    || found
+                        .replace(run.id)
+                        .is_some_and(|previous| previous != run.id))
+            {
+                return Err(HostedError::InvalidReceipt);
+            }
+        }
+        if len < 100 {
+            return Ok(found);
+        }
+    }
+    // GitHub caps searches at 1000 results. Do not use a truncated listing to
+    // assert uniqueness; a bounded stall expires instead of guessing.
+    Ok(None)
+}
+
+fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64) -> Result<()> {
+    let error = HostedError::InvalidReceipt;
+    if jobs.total_count != 3 || jobs.jobs.len() != 3 {
+        return Err(error);
+    }
+    let receipt_name = format!(
+        "Receipt {} {}",
+        journal.integration_oid, journal.correlation
+    );
+    let receipt_step = format!(
+        "Confirm trusted verification completed for {}",
+        journal.candidate_branch
+    );
+    let mut ids = std::collections::HashSet::new();
+    let mut suites = std::collections::HashSet::new();
+    for job in &jobs.jobs {
+        if job.id == 0
+            || !ids.insert(job.id)
+            || !suites.insert(job.name.as_str())
+            || job.run_id != id
+            || job.run_attempt != 1
+            || job.head_sha != journal.workflow_sha
+            || job.status != "completed"
+            || job.conclusion.as_deref() != Some("success")
+        {
+            return Err(error);
+        }
+        let step_passed = |name| {
+            let mut steps = job.steps.iter().filter(|step| step.name == name);
+            steps.next().is_some_and(|step| {
+                step.status == "completed" && step.conclusion.as_deref() == Some("success")
+            }) && steps.next().is_none()
+        };
+        let valid = match job.name.as_str() {
+            "Verify Rust" | "Verify Swift" => {
+                let command = if job.name == "Verify Rust" {
+                    "Rust workspace including process and recovery tests"
+                } else {
+                    "Mac client"
+                };
+                step_passed("Fetch exact public revision without credentials")
+                    && step_passed(command)
+                    && step_passed("Confirm integration revision and clean tracked sources")
+            }
+            name if name == receipt_name => step_passed(receipt_step.as_str()),
+            _ => false,
+        };
+        if !valid {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+struct Gh;
+
+// Reap on errors, timeout and unwind (including a heartbeat panic). No child
+// output is surfaced in an error, persisted in state, or used as a test verdict.
+struct ApiChild(Child);
+
+impl Drop for ApiChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+impl Api for Gh {
+    fn now(&self) -> Result<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .map_err(|_| HostedError::State)
+    }
+
+    fn wait(&mut self, budget: &mut Budget<'_>) -> Result<()> {
+        let until = Instant::now() + POLL;
+        while Instant::now() < until {
+            budget.pulse()?;
+            thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    fn call(
+        &mut self,
+        target: &str,
+        dispatch: Option<&Journal>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Vec<u8>> {
+        budget.pulse()?;
+        let io = |_| HostedError::Unavailable;
+        let mut output = tempfile::tempfile().map_err(io)?;
+        let path = env::var_os("PATH").ok_or(HostedError::Unavailable)?;
+        let path = env::join_paths(env::split_paths(&path).filter(|p| p.is_absolute()))
+            .map_err(|_| HostedError::Unavailable)?;
+        let home = env::var_os("HOME")
+            .filter(|h| Path::new(h).is_absolute())
+            .ok_or(HostedError::Unavailable)?;
+        let mut gh = Command::new("gh");
+        gh.current_dir("/")
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", path)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(output.try_clone().map_err(io)?))
+            .stderr(Stdio::null())
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                "-H",
+                "Accept: application/vnd.github+json",
+            ]);
+        if let Some(journal) = dispatch {
+            gh.args(["--method", "POST", "-f", "ref=main"])
+                .arg("-f")
+                .arg(format!(
+                    "inputs[integration_oid]={}",
+                    journal.integration_oid
+                ))
+                .arg("-f")
+                .arg(format!(
+                    "inputs[candidate_branch]={}",
+                    journal.candidate_branch
+                ))
+                .arg("-f")
+                .arg(format!("inputs[correlation]={}", journal.correlation));
+        } else {
+            gh.args(["--method", "GET"]);
+        }
+        let mut child = ApiChild(gh.arg(target).spawn().map_err(io)?);
+        let until = Instant::now() + CALL_TIMEOUT;
+        loop {
+            budget.pulse()?;
+            if output.metadata().map_err(io)?.len() > MAX_JSON || Instant::now() >= until {
+                return Err(HostedError::Unavailable);
+            }
+            if let Some(status) = child.0.try_wait().map_err(io)? {
+                if !status.success() {
+                    return Err(HostedError::Unavailable);
+                }
+                let mut bytes = Vec::new();
+                use std::io::{Seek, SeekFrom};
+                output.seek(SeekFrom::Start(0)).map_err(io)?;
+                output
+                    .take(MAX_JSON + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(io)?;
+                return if bytes.len() as u64 <= MAX_JSON {
+                    Ok(bytes)
+                } else {
+                    Err(HostedError::Unavailable)
+                };
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MAIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const NEW_MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const REF: &str = "refs/heads/pandaemon/candidate/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RUN: u64 = 987;
+    const WORKFLOW: u64 = 345;
+
+    #[derive(Default)]
+    struct Sim {
+        now: u64,
+        posts: usize,
+        lookups: usize,
+        run_fetches: usize,
+        job_fetches: usize,
+        wait_seconds: u64,
+        title: Option<String>,
+        correlation: Option<String>,
+        uncertain: bool,
+        invisible: bool,
+        interrupt_on_wait: bool,
+        in_progress: bool,
+        duplicate: bool,
+        wrong_pin: bool,
+        bad_run: Option<(&'static str, Value)>,
+        bad_receipt: Option<(&'static str, Value)>,
+    }
+
+    fn repo() -> Value {
+        json!({"full_name": REPO, "private": false})
+    }
+
+    fn step(name: &str) -> Value {
+        json!({"name": name, "status": "completed", "conclusion": "success"})
+    }
+
+    fn job(id: u64, name: &str, steps: Vec<Value>) -> Value {
+        json!({"id": id, "run_id": RUN, "run_attempt": 1, "head_sha": MAIN, "name": name,
+                "status": "completed", "conclusion": "success", "steps": steps})
+    }
+
+    fn verification_steps(name: &str) -> Vec<Value> {
+        vec![
+            step("Fetch exact public revision without credentials"),
+            step(name),
+            step("Confirm integration revision and clean tracked sources"),
+        ]
+    }
+
+    impl Api for Sim {
+        fn now(&self) -> Result<u64> {
+            Ok(self.now)
+        }
+
+        fn wait(&mut self, budget: &mut Budget<'_>) -> Result<()> {
+            self.now += self.wait_seconds.max(1);
+            // Simulate passage of time between pulses without sleeping.
+            budget.last = None;
+            budget.pulse()?;
+            if self.interrupt_on_wait {
+                return Err(HostedError::Interrupted);
+            }
+            Ok(())
+        }
+
+        fn call(
+            &mut self,
+            target: &str,
+            dispatch: Option<&Journal>,
+            budget: &mut Budget<'_>,
+        ) -> Result<Vec<u8>> {
+            budget.pulse()?;
+            if let Some(journal) = dispatch {
+                assert_eq!(
+                    target,
+                    format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}/dispatches")
+                );
+                assert_eq!(journal.integration_oid, OID);
+                assert_eq!(journal.candidate_branch, REF);
+                assert_eq!(journal.workflow_sha, MAIN);
+                self.posts += 1;
+                self.title = Some(journal.title());
+                self.correlation = Some(journal.correlation.clone());
+                return if self.uncertain {
+                    Err(HostedError::Unavailable)
+                } else {
+                    Ok(vec![])
+                };
+            }
+            let response = if target == REPO_API {
+                repo()
+            } else if target == format!("{REPO_API}/git/ref/heads/main") {
+                json!({"ref":"refs/heads/main", "object":{"sha": MAIN, "type":"commit"}})
+            } else if target == format!("{REPO_API}/contents/{WORKFLOW_PATH}?ref={MAIN}") {
+                let content = if self.wrong_pin {
+                    b"name: forgery\n"
+                } else {
+                    WORKFLOW_BYTES
+                };
+                json!({"path": WORKFLOW_PATH, "type": "file", "encoding": "base64", "content": STANDARD.encode(content)})
+            } else if target == format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}") {
+                json!({"id": WORKFLOW, "path": WORKFLOW_PATH, "name": WORKFLOW_NAME, "state": "active"})
+            } else if target.starts_with(&format!(
+                "{REPO_API}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&branch=main&"
+            )) {
+                self.lookups += 1;
+                let mut runs =
+                    vec![json!({"id": 2, "display_title": format!("Verify {OID} unrelated")})];
+                if !self.invisible {
+                    runs.push(json!({"id": RUN, "display_title": self.title}));
+                    if self.duplicate {
+                        runs.push(json!({"id": RUN+1, "display_title": self.title}));
+                    }
+                }
+                json!({"workflow_runs": runs})
+            } else if target == format!("{REPO_API}/actions/runs/{RUN}") {
+                self.run_fetches += 1;
+                let mut run = json!({
+                    "id": RUN, "workflow_id": WORKFLOW, "path": format!("{WORKFLOW_PATH}@refs/heads/main"),
+                    "repository": repo(), "head_repository": repo(), "event": "workflow_dispatch", "head_branch": "main",
+                    "head_sha": MAIN, "display_title": self.title, "run_attempt": 1,
+                    "status": if self.in_progress {"in_progress"} else {"completed"},
+                    "conclusion": (!self.in_progress).then_some("success"),
+                });
+                if let Some((key, value)) = &self.bad_run {
+                    run[*key] = value.clone();
+                }
+                run
+            } else if target
+                == format!("{REPO_API}/actions/runs/{RUN}/attempts/1/jobs?per_page=100")
+            {
+                self.job_fetches += 1;
+                let mut receipt = job(
+                    3,
+                    &format!("Receipt {OID} {}", self.correlation.as_ref().unwrap()),
+                    vec![step(&format!(
+                        "Confirm trusted verification completed for {REF}"
+                    ))],
+                );
+                if let Some((key, value)) = &self.bad_receipt {
+                    receipt[*key] = value.clone();
+                }
+                json!({"total_count": 3, "jobs": [
+                    job(1, "Verify Rust", verification_steps("Rust workspace including process and recovery tests")),
+                    job(2, "Verify Swift", verification_steps("Mac client")), receipt]})
+            } else {
+                panic!("unexpected simulated endpoint: {target}");
+            };
+            Ok(serde_json::to_vec(&response).unwrap())
+        }
+    }
+
+    fn request(dir: &Path) -> HostedRequest<'_> {
+        HostedRequest {
+            state_dir: dir,
+            integration_oid: OID,
+            candidate_branch: REF,
+        }
+    }
+
+    fn journal(dir: &Path) -> Journal {
+        serde_json::from_slice(&fs::read(dir.join(format!("{OID}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn uncertain_dispatch_is_recovered_then_receipt_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim {
+            uncertain: true,
+            invisible: true,
+            ..Default::default()
+        };
+        let mut beats = 0;
+        assert_eq!(
+            run(&request, &mut api, || {
+                beats += 1;
+                if beats > 1 {
+                    anyhow::bail!("simulated sensitive diagnostic")
+                }
+                Ok(())
+            }),
+            Err(HostedError::Interrupted)
+        );
+        assert!(!HostedError::Interrupted.to_string().contains("sensitive"));
+        let intent = journal(dir.path());
+        assert_eq!(intent.run_id, None);
+        assert_eq!(
+            intent.correlation,
+            api.correlation.as_ref().unwrap().as_str()
+        );
+        api.invisible = false;
+        api.in_progress = true;
+        api.interrupt_on_wait = true;
+        assert_eq!(
+            run(&request, &mut api, || Ok(())),
+            Err(HostedError::Interrupted)
+        );
+        assert_eq!(journal(dir.path()).run_id, Some(RUN));
+        assert_eq!(api.lookups, 2);
+        api.in_progress = false;
+        let receipt = run(&request, &mut api, || Ok(())).unwrap();
+        assert_eq!(receipt.run_id, RUN);
+        assert_eq!(receipt.run_attempt, 1);
+        assert_eq!(receipt.integration_oid, OID);
+        assert_eq!(receipt.workflow_sha, MAIN);
+        assert_eq!(receipt.correlation, intent.correlation);
+        assert_eq!(receipt, run(&request, &mut api, || Ok(())).unwrap());
+        assert_eq!(
+            (api.posts, api.lookups, api.run_fetches, api.job_fetches),
+            (1, 2, 2, 1)
+        );
+    }
+
+    #[test]
+    fn main_moved_after_dispatch_is_terminal_with_run_and_both_workflow_shas() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim {
+            bad_run: Some(("head_sha", json!(NEW_MAIN))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                run(&request, &mut api, || Ok(())),
+                Err(HostedError::WorkflowHeadChanged)
+            );
+        }
+        let state = journal(dir.path());
+        assert!(matches!(state.outcome, Some(Outcome::WorkflowHeadChanged)));
+        assert_eq!(state.run_id, Some(RUN));
+        assert_eq!(state.workflow_sha, MAIN);
+        assert_eq!(state.observed_workflow_sha.as_deref(), Some(NEW_MAIN));
+        assert_eq!(state.integration_oid, OID);
+        assert_eq!((api.posts, api.run_fetches, api.job_fetches), (1, 1, 0));
+    }
+
+    #[test]
+    fn rejects_wrong_workflow_sha_run_event_attempt_or_repository() {
+        for (key, value, error) in [
+            ("workflow_id", json!(12), HostedError::InvalidReceipt),
+            (
+                "path",
+                json!(".github/workflows/other.yml"),
+                HostedError::InvalidReceipt,
+            ),
+            ("head_sha", json!(OID), HostedError::WorkflowHeadChanged),
+            ("id", json!(RUN + 1), HostedError::InvalidReceipt),
+            ("event", json!("push"), HostedError::InvalidReceipt),
+            ("head_branch", json!("topic"), HostedError::InvalidReceipt),
+            (
+                "display_title",
+                json!("unrelated"),
+                HostedError::InvalidReceipt,
+            ),
+            ("run_attempt", json!(2), HostedError::InvalidReceipt),
+            (
+                "repository",
+                json!({"full_name": "other/Pandaemon", "private": false}),
+                HostedError::InvalidReceipt,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut api = Sim {
+                bad_run: Some((key, value)),
+                ..Default::default()
+            };
+            assert_eq!(
+                run(&request(dir.path()), &mut api, || Ok(())),
+                Err(error),
+                "{key}"
+            );
+            assert_eq!(api.job_fetches, 0);
+        }
+    }
+
+    #[test]
+    fn successful_run_must_have_matching_successful_receipt_job_and_candidate_ref() {
+        for tamper in [
+            ("id", json!(2)),
+            ("head_sha", json!(OID)),
+            ("name", json!("receipt for a different candidate")),
+            ("run_id", json!(RUN + 1)),
+            ("run_attempt", json!(2)),
+            ("conclusion", json!("failure")),
+            (
+                "steps",
+                json!([step(
+                    "Confirm trusted verification completed for refs/heads/wrong"
+                )]),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut api = Sim {
+                bad_receipt: Some(tamper.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                run(&request(dir.path()), &mut api, || Ok(())),
+                Err(HostedError::InvalidReceipt),
+                "{}",
+                tamper.0
+            );
+        }
+    }
+
+    #[test]
+    fn matched_run_failure_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = Sim {
+            bad_run: Some(("conclusion", json!("failure"))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                run(&request(dir.path()), &mut api, || Ok(())),
+                Err(HostedError::TestFailed)
+            );
+        }
+        assert_eq!(journal(dir.path()).run_id, Some(RUN));
+        assert_eq!((api.posts, api.run_fetches, api.job_fetches), (1, 1, 0));
+    }
+
+    #[test]
+    fn wrong_pin_or_candidate_ref_never_dispatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = Sim {
+            wrong_pin: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run(&request(dir.path()), &mut api, || Ok(())),
+            Err(HostedError::UntrustedWorkflow)
+        );
+        let bad = HostedRequest {
+            candidate_branch: "refs/heads/main",
+            ..request(dir.path())
+        };
+        assert_eq!(
+            run(&bad, &mut api, || Ok(())),
+            Err(HostedError::InvalidRequest)
+        );
+        assert_eq!(api.posts, 0);
+        assert!(!dir.path().join(format!("{OID}.json")).exists());
+    }
+
+    #[test]
+    fn ambiguous_dispatch_expires_without_retry_and_duplicate_titles_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = Sim {
+            uncertain: true,
+            invisible: true,
+            wait_seconds: DEADLINE.as_secs(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                run(&request(dir.path()), &mut api, || Ok(())),
+                Err(HostedError::TimedOut)
+            );
+        }
+        assert_eq!((api.posts, api.lookups), (1, 1));
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = Sim {
+            duplicate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run(&request(dir.path()), &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+        assert_eq!(api.run_fetches, 0);
+    }
+
+    #[test]
+    fn lock_contention_and_damaged_journal_are_not_dispatch_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = fs::File::create(dir.path().join(format!("{OID}.lock"))).unwrap();
+        lock.try_lock().unwrap();
+        let mut api = Sim::default();
+        assert_eq!(
+            run(&request(dir.path()), &mut api, || Ok(())),
+            Err(HostedError::Busy)
+        );
+        drop(lock);
+        fs::write(dir.path().join(format!("{OID}.json")), b"corrupted").unwrap();
+        assert_eq!(
+            run(&request(dir.path()), &mut api, || Ok(())),
+            Err(HostedError::State)
+        );
+        assert_eq!(api.posts, 0);
+    }
+}
