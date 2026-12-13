@@ -10,6 +10,7 @@ pub fn digest(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+pub mod auth;
 mod child;
 pub mod local;
 pub mod marten;
