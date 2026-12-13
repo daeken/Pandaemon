@@ -5,6 +5,7 @@ import SwiftUI
 final class Store: ObservableObject {
     @Published var cards: [Card] = []
     @Published var truncated = 0
+    @Published var totalCards: Int?
     @Published var currentID: Int?
     @Published var selectedID: Int?
     @Published var error: String?
@@ -15,6 +16,21 @@ final class Store: ObservableObject {
     @Published var status = ""
     @Published var detailLoading = false
     private let cli = CLI()
+    private let loadBoard: () throws -> Board
+    private let runMutation: ([String]) throws -> Data
+
+    init(loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil) {
+        let cli = CLI()
+        self.loadBoard = loadBoard ?? { try cli.board() }
+        self.runMutation = runMutation ?? { try cli.run($0) }
+    }
+
+    private func apply(_ board: Board) {
+        cards = board.cards
+        truncated = board.truncated
+        totalCards = board.totalCards
+    }
+
     private var detailGeneration = 0
     private var refreshing = false
     private var refreshPending = false
@@ -26,16 +42,15 @@ final class Store: ObservableObject {
         guard !refreshing else { refreshPending = true; return }
         refreshing = true
         loading = cards.isEmpty
-        let cli = cli
+        let loadBoard = loadBoard
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try cli.board() }
+            let result = Result { try loadBoard() }
             DispatchQueue.main.async {
                 self.refreshing = false
                 self.loading = false
                 switch result {
                 case .success(let board):
-                    self.cards = board.cards
-                    self.truncated = board.truncated
+                    self.apply(board)
                     self.error = nil
                     if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
                 case .failure(let error): self.error = error.localizedDescription
@@ -69,9 +84,9 @@ final class Store: ObservableObject {
     func mutate(_ args: [String], after: (() -> Void)? = nil) {
         guard !busy else { return }
         busy = true
-        let cli = cli
+        let runMutation = runMutation
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try cli.run(args) }
+            let result = Result { try runMutation(args) }
             DispatchQueue.main.async {
                 self.busy = false
                 switch result {
@@ -84,9 +99,9 @@ final class Store: ObservableObject {
 
     // Refresh stale revision data without immediately hiding the operation error.
     private func refreshAfterError() {
-        let cli = cli
+        let loadBoard = loadBoard
         DispatchQueue.global(qos: .userInitiated).async {
-            if let board = try? cli.board() { DispatchQueue.main.async { self.cards = board.cards; self.truncated = board.truncated } }
+            if let board = try? loadBoard() { DispatchQueue.main.async { self.apply(board) } }
         }
     }
 
