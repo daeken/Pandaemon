@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Combine
 
@@ -14,32 +15,22 @@ struct MainView: View {
     @EnvironmentObject private var store: Store
     @State private var addVisible = false
     @State private var statusVisible = false
-    private let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
+    private let refreshTicks: AnyPublisher<Date, Never>
+
+    init(refreshTicks: AnyPublisher<Date, Never> = Timer.publish(every: 15, on: .main, in: .common).autoconnect().eraseToAnyPublisher()) {
+        self.refreshTicks = refreshTicks
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            if let error = store.error {
-                HStack(alignment: .top) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-                    Text(error).textSelection(.enabled)
-                    Spacer()
-                    Button("Dismiss") { store.error = nil }.buttonStyle(.plain)
-                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.1))
-            }
-            if store.truncated > 0 {
-                Label("Some cards are not shown (\(store.truncated) omitted). Child progress comes from the server.", systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundColor(.secondary)
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.08))
-            }
+            BoardNotices()
             if store.loading { Spacer(); ProgressView("Loading board…"); Spacer() }
             else if store.cards.isEmpty {
                 Spacer()
                 VStack(spacing: 8) {
                     Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundColor(.secondary)
-                    Text("No board available").font(.title3)
+                    BoardDisplayText("No board available", style: .title3)
                     Text("Start Pandaemon and refresh to see your projects.").foregroundColor(.secondary)
                     HStack {
                         Button("Refresh") { store.refresh() }
@@ -60,7 +51,7 @@ struct MainView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { store.refresh() }
-        .onReceive(timer) { _ in store.refresh() }
+        .onReceive(refreshTicks) { _ in store.refresh() }
         .sheet(isPresented: $addVisible) { if let id = store.currentID { AddCard(parent: id) } }
         .sheet(isPresented: $statusVisible) { StatusView() }
     }
@@ -81,6 +72,7 @@ struct MainView: View {
                 Button { store.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 Button { addVisible = true } label: { Label("Add card", systemImage: "plus") }.disabled(store.currentID == nil || store.busy)
             }
+            BoardTotalLabel()
             HStack(spacing: 5) {
                 ForEach(store.tree.breadcrumb(store.currentID)) { card in
                     if card.id != store.tree.breadcrumb(store.currentID).first?.id { Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary) }
@@ -116,6 +108,47 @@ struct MainView: View {
     }
 }
 
+// These views read the same Store used by the window; the total is independent
+// of the current navigation context and of the returned-card count.
+struct BoardTotalLabel: View {
+    @EnvironmentObject private var store: Store
+
+    var body: some View {
+        if let total = store.totalCards {
+            BoardDisplayText("Entire board: \(total) \(total == 1 ? "card" : "cards") total",
+                             style: .subheadline, color: .secondaryLabelColor)
+                .accessibilityIdentifier("board-total")
+        }
+    }
+}
+
+struct BoardNotices: View {
+    @EnvironmentObject private var store: Store
+
+    var body: some View {
+        if let error = store.error {
+            HStack(alignment: .top) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                BoardDisplayText(error, selectable: true)
+                Spacer()
+                Button("Dismiss") { store.error = nil }.buttonStyle(.plain)
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.1))
+        }
+        if store.truncated > 0 {
+            Label {
+                BoardDisplayText("Some cards are not shown (\(store.truncated) omitted). Child progress comes from the server.",
+                                 style: .callout, color: .secondaryLabelColor)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+            }
+            .font(.callout).foregroundColor(.secondary)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.08))
+        }
+    }
+}
+
 struct WaitingNotice: View {
     let card: Card
 
@@ -147,8 +180,12 @@ struct CardTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button { store.select(card.id) } label: {
-                Text(card.title).font(.headline).frame(maxWidth: .infinity, alignment: .leading)
-            }.buttonStyle(.plain)
+                BoardDisplayText(card.title, style: .headline)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel(Text(verbatim: card.title))
             HStack {
                 Text(card.kind).lineLimit(1)
                 Spacer()
