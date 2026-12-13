@@ -134,6 +134,19 @@ fn backup_database(live: &Path, destination: &Path) -> Result<()> {
 /// Capture into an existing empty directory. Partial output must be discarded
 /// by the caller on error; it is never suitable for recovery.
 pub fn capture(live: &Path, destination: &Path) -> Result<()> {
+    capture_inner(
+        live,
+        destination,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn capture_inner(
+    live: &Path,
+    destination: &Path,
+    #[cfg(test)] fail_write: Option<i32>,
+) -> Result<()> {
     require_dir(live)?;
     require_dir(destination)?;
     let output = File::open(destination)?;
@@ -180,6 +193,11 @@ pub fn capture(live: &Path, destination: &Path) -> Result<()> {
                 .open(card_dir.join("transcript.jsonl"))?;
             check_entry(&transcript.path, false)?.context("transcript disappeared")?;
             let mut source = File::open(&transcript.path)?;
+            #[cfg(test)]
+            if let Some(errno) = fail_write {
+                return Err(io::Error::from_raw_os_error(errno))
+                    .context("write snapshot transcript");
+            }
             let copied = io::copy(&mut (&mut source).take(transcript.len), &mut target)?;
             ensure!(
                 copied == transcript.len,
@@ -192,6 +210,20 @@ pub fn capture(live: &Path, destination: &Path) -> Result<()> {
     }
     output.sync_all()?;
     Ok(())
+}
+
+#[path = "snapshot/recovery.rs"]
+mod recovery;
+pub(super) use recovery::{publish, restore};
+
+#[cfg(test)]
+#[path = "snapshot/storage_failure_tests.rs"]
+mod storage_failure_tests;
+
+#[cfg(test)]
+std::thread_local! {
+    // Only publication consumes this one-shot fault; rehearsal copies do not.
+    pub(crate) static BACKUP_WRITE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

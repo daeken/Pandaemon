@@ -61,6 +61,10 @@ pub struct Journal {
     pub rejected: BTreeSet<String>,
     pub deployments: BTreeMap<String, Receipt>,
     pub last_error: Option<String>,
+    // Block ordinary deploys after an unproven pre-admission restore. Only
+    // operator reconciliation can make this data eligible for live use again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) restore_blocked: bool,
     pub crashes: Vec<u64>,
     #[serde(default)]
     pub imported: BTreeSet<String>,

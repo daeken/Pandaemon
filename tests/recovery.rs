@@ -11,6 +11,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod storage_recovery;
+
 const SUPERVISOR: &str = env!("CARGO_BIN_EXE_panda-supervisor");
 const PANDA: &str = env!("CARGO_BIN_EXE_panda");
 const SERVER: &str = env!("CARGO_BIN_EXE_panda-server");
@@ -682,6 +684,19 @@ fn restart_rejects_unfinished_deployments_at_each_durable_phase() {
                 .unwrap()
                 .contains("interrupted")
         );
+        if phase == "starting_trial" {
+            // This synthetic phase has no published backup. Refuse to start
+            // the confirmed executable on possibly mutated live state.
+            assert_eq!(recovered["phase"], "recovery");
+            assert!(
+                recovered["last_error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("restore refused")
+            );
+            assert!(!h.cmd(&["show"]).status.success());
+            continue;
+        }
         h.wait(|j| j["phase"] == "running");
         let card = h.show();
         assert_eq!(card["title"], "paused before interruption", "phase {phase}");
