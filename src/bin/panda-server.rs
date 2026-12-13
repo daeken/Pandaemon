@@ -86,6 +86,42 @@ fn card_value(card: &Card) -> Result<Value> {
     Ok(value)
 }
 
+// Build from the collected vector only: neither the total nor the omitted count
+// may observe a later database state. The closure preserves existing per-card
+// derived-state and error behavior.
+fn board_snapshot(
+    all: &[Card],
+    mut render: impl FnMut(&Card, (usize, usize)) -> Result<Value>,
+) -> Result<Value> {
+    let mut counts: HashMap<i64, (usize, usize)> = HashMap::new();
+    for child in all {
+        if let Some(parent) = child.parent_id
+            && child.column != Column::Ideas
+        {
+            let count = counts.entry(parent).or_default();
+            count.1 += 1;
+            if child.column == Column::Done {
+                count.0 += 1;
+            }
+        }
+    }
+    let mut cards = Vec::new();
+    let mut bytes = 0;
+    for card in all {
+        let item = render(card, counts.get(&card.id).copied().unwrap_or_default())?;
+        let size = serde_json::to_vec(&item)?.len() + 1;
+        ensure!(size < MAX_HISTORY_BYTES, "card exceeds the response limit");
+        if bytes + size > MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes += size;
+        cards.push(item);
+    }
+    let total_cards = all.len();
+    let omitted = total_cards - cards.len();
+    Ok(json!({"cards": cards, "truncated": omitted, "total_cards": total_cards}))
+}
+
 fn now_seconds() -> Result<i64> {
     Ok(i64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -523,38 +559,9 @@ impl Server {
             Request::Board => {
                 let now = now_seconds()?;
                 let all = self.board.cards()?;
-                // Count from the same complete snapshot as returned parent links
-                // and columns, before applying the response size limit.
-                let mut counts: HashMap<i64, (usize, usize)> = HashMap::new();
-                for child in &all {
-                    if let Some(parent) = child.parent_id
-                        && child.column != Column::Ideas
-                    {
-                        let count = counts.entry(parent).or_default();
-                        count.1 += 1;
-                        if child.column == Column::Done {
-                            count.0 += 1;
-                        }
-                    }
-                }
-                let mut cards = Vec::new();
-                let mut bytes = 0;
-                for card in &all {
-                    let item = self.board_card(
-                        card,
-                        now,
-                        counts.get(&card.id).copied().unwrap_or_default(),
-                    )?;
-                    let size = serde_json::to_vec(&item)?.len() + 1;
-                    ensure!(size < MAX_HISTORY_BYTES, "card exceeds the response limit");
-                    if bytes + size > MAX_HISTORY_BYTES {
-                        break;
-                    }
-                    bytes += size;
-                    cards.push(item);
-                }
-                let omitted = all.len() - cards.len();
-                Ok(Reply::Card(json!({"cards": cards, "truncated": omitted})))
+                Ok(Reply::Card(board_snapshot(&all, |card, counts| {
+                    self.board_card(card, now, counts)
+                })?))
             }
             Request::Add {
                 parent,
@@ -699,4 +706,82 @@ fn main() -> Result<()> {
     drop(server);
     drop(lock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(id: i64) -> Card {
+        Card {
+            id,
+            parent_id: None,
+            title: format!("{id}"),
+            column: Column::Backlog,
+            pause: Pause::Normal,
+            revision: 1,
+        }
+    }
+
+    // A JSON string with exactly `size` bytes under the existing +1 accounting.
+    fn sized(size: usize) -> Value {
+        json!("x".repeat(size - 3))
+    }
+
+    #[test]
+    fn empty_snapshot_uses_real_builder() -> Result<()> {
+        let result = board_snapshot(&[], |_, _| unreachable!())?;
+        assert_eq!(
+            result,
+            json!({"cards": [], "truncated": 0, "total_cards": 0})
+        );
+        assert_eq!(result["total_cards"].as_u64(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn byte_boundaries_and_errors_keep_original_prefix() -> Result<()> {
+        let all = vec![card(1), card(2), card(3)];
+        let exact = board_snapshot(&all, |c, _| {
+            Ok(match c.id {
+                1 => sized(MAX_HISTORY_BYTES - 5),
+                2 => Value::Null, // four serialized bytes plus one
+                _ => Value::Null,
+            })
+        })?;
+        assert_eq!(exact["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(exact["truncated"], 1);
+        assert_eq!(exact["total_cards"], 3);
+        let short = board_snapshot(&all, |c, _| {
+            Ok(if c.id == 1 {
+                sized(MAX_HISTORY_BYTES - 4)
+            } else {
+                Value::Null
+            })
+        })?;
+        assert_eq!(short["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(short["truncated"], 2);
+        let err = board_snapshot(&all, |_, _| Ok(sized(MAX_HISTORY_BYTES))).unwrap_err();
+        assert!(err.to_string().contains("card exceeds the response limit"));
+        let err =
+            board_snapshot(&all, |_, _| -> Result<Value> { bail!("render failed") }).unwrap_err();
+        assert!(err.to_string().contains("render failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn insertion_after_collection_does_not_change_snapshot_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut board = Board::open(dir.path().join("board.sqlite"))?;
+        let actor = Attribution::new("test");
+        let root = board.create_project("root", &actor)?;
+        let all = board.cards()?;
+        board.create_card(root.id, "later", Column::Backlog, &actor)?;
+        assert_eq!(board.cards()?.len(), 2);
+        let result = board_snapshot(&all, |c, _| card_value(c))?;
+        assert_eq!(result["total_cards"], 1);
+        assert_eq!(result["truncated"], 0);
+        assert_eq!(result["cards"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
 }
