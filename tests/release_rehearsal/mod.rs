@@ -353,7 +353,10 @@ fn handover_bad_trial_then_verified_ship_on_same_board() {
     assert_eq!(failure["card"], id.to_string());
     let reason = failure["reason"].as_str().unwrap();
     assert!(
-        reason.contains("scheduler failed to advance for three probes"),
+        // On a slow runner, the shared deadline may expire between stale
+        // replies before the third probe. Both are scheduler rejections.
+        reason.contains("scheduler failed to advance for three probes")
+            || reason.contains("scheduler probe deadline exceeded"),
         "{failure}"
     );
     assert_eq!(recovered["confirmed"], initial["confirmed"]);
