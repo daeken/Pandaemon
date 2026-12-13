@@ -5,7 +5,7 @@
 //! credentials out of the checkout/prompts and prevent concurrent local mutation
 //! of the worktree; path checks are not a sandbox for an adversarial local user.
 use crate::marten;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -29,7 +29,7 @@ const MAX_WRITTEN: usize = 256 * 1024;
 const PAGE: usize = 40;
 
 const INSTRUCTIONS: &str = r#"You are a worker in a trusted Git worktree. The user's prompt is the task.
-The host accepts one JSON object per turn, with no prose or Markdown fences.
+Respond ONLY in your final answer, never in commentary or progress updates. Each tool request is itself a final answer: emit it once, then stop. The host accepts one JSON object per turn, with no prose or Markdown fences.
 For a tool call, use exactly one of these objects, with no extra fields:
 {"tool":"list","prefix":"","skip":0} — list paths starting with prefix (use a directory prefix ending in / if helpful); continue with next_skip when present.
 {"tool":"read","path":"relative/file","offset":0} — read a UTF-8 page; offset is a byte offset, not a line number; use next_offset when present.
@@ -97,6 +97,30 @@ fn ensure_separate(root: &Path, secrets: &Path) -> Result<()> {
     }
 }
 
+// Subscription streams may repeat the same tool object. Never execute a
+// second command or accept conflicting results from a single turn.
+fn single_frame(reply: &str) -> Result<&str> {
+    let mut frames = serde_json::Deserializer::from_str(reply).into_iter::<Value>();
+    let value = frames
+        .next()
+        .context("empty worker reply")?
+        .map_err(|_| anyhow::anyhow!("invalid worker reply JSON"))?;
+    ensure!(value.is_object(), "worker reply is not a JSON object");
+    let end = frames.byte_offset();
+    if reply[end..].trim().is_empty() {
+        return Ok(reply);
+    }
+    let first = reply[..end].trim();
+    let mut tail = reply[end..].trim_start();
+    while !tail.is_empty() {
+        tail = tail
+            .strip_prefix(first)
+            .context("conflicting worker reply frames")?
+            .trim_start();
+    }
+    Ok(first)
+}
+
 fn run(
     mut worktree: Worktree,
     prompt: &str,
@@ -129,8 +153,8 @@ fn run(
             reply.len() <= MAX_REPLY,
             "model reply exceeds the size limit"
         );
-        let value: Value = serde_json::from_str(&reply)
-            .map_err(|_| anyhow::anyhow!("invalid worker reply JSON"))?;
+        let reply = single_frame(&reply)?.to_owned();
+        let value: Value = serde_json::from_str(&reply)?;
         let object = value
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("worker reply is not a JSON object"))?;
@@ -523,6 +547,17 @@ mod tests {
         git(&repo, &["worktree", "add", "-qd", "../work"], 1024)?;
         let path = temp.path().join("work");
         Ok((temp, path))
+    }
+
+    #[test]
+    fn duplicate_frames_collapse_but_conflicting_actions_fail() {
+        let read = r#"{"tool":"read","path":"state.txt","offset":0}"#;
+        assert_eq!(
+            single_frame(&format!("{read}{read}\n{read}")).unwrap(),
+            read
+        );
+        assert!(single_frame(&format!("{read}{{\"status\":\"done\"}}")).is_err());
+        assert!(single_frame(&format!("{read} trailing")).is_err());
     }
 
     #[test]
