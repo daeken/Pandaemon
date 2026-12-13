@@ -3,6 +3,7 @@
 import json
 import pathlib
 import sys
+import time
 
 if sys.argv[1:] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr)
@@ -21,6 +22,22 @@ elif key == "approval":
     verdict = "approved"
 elif key == "implement":
     assert sandbox == "workspace-write"
+    fixture = pathlib.Path(__file__).parent
+    if (fixture / "gate-implementation").exists():
+        # Leave a partial edit before the server disappears. The gate lives
+        # outside the worktree, so it cannot be swept into a worker commit.
+        with (fixture / "implementation-invocations").open("a") as log:
+            log.write("invoked\n")
+        pathlib.Path("feature.txt").write_text("interrupted\n")
+        started = fixture / "implementation-started"
+        ready = started.with_suffix(".tmp")
+        ready.write_text(str(pathlib.Path.cwd()))
+        ready.replace(started)
+        deadline = time.monotonic() + 12
+        while not (fixture / "finish-implementation").exists():
+            if time.monotonic() >= deadline:
+                sys.exit("fixture gate timed out")
+            time.sleep(0.02)
     pathlib.Path("feature.txt").write_text("implemented\n")
 elif key in ("integrate", "verify"):
     assert sandbox == "read-only"
@@ -28,3 +45,5 @@ elif key in ("integrate", "verify"):
     if key == "verify":
         verdict = "passed"
 output.write_text(json.dumps({"summary": "Local automation fixture " + key, "verdict": verdict}))
+if key == "implement" and (fixture / "gate-implementation").exists():
+    (fixture / "implementation-finished").touch()
