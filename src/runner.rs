@@ -17,6 +17,26 @@ use std::{
 
 const SUMMARY_LIMIT: usize = 32 * 1024;
 
+#[derive(Debug)]
+struct ExecutionStage(&'static str);
+impl std::fmt::Display for ExecutionStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ExecutionStage {}
+
+fn execution_diagnostic(error: &anyhow::Error) -> String {
+    // Never serialize arbitrary errors or their causes into the board or logs.
+    if let Some(native) = error.downcast_ref::<crate::native::Diagnostic>() {
+        native.to_string()
+    } else if let Some(stage) = error.downcast_ref::<ExecutionStage>() {
+        stage.to_string()
+    } else {
+        "execution (turn unavailable): inspect the retained worktree and worker state".into()
+    }
+}
+
 type SendRequest<'a> = dyn FnMut(Value) -> Result<Value> + 'a;
 type Invoke<'a> =
     dyn FnMut(&Path, &str, bool, &mut dyn FnMut() -> Result<()>) -> Result<String> + 'a;
@@ -225,21 +245,30 @@ fn perform(
     send: &mut SendRequest<'_>,
 ) -> Result<Value> {
     let mut heartbeat = || {
-        send(json!({"op":"heartbeat", "session":job.session}))?;
+        send(json!({"op":"heartbeat", "session":job.session})).map_err(|_| {
+            ExecutionStage(
+                "lease (outside model turn): check the worker lease and board connection",
+            )
+        })?;
         Ok(())
     };
     heartbeat()?;
     let root = home.join("workspaces");
     let workspace = if job.kind == "verification" {
-        Workspace::open_pinned(&root, repo, job.card, &job.commits[0])?
+        Workspace::open_pinned(&root, repo, job.card, &job.commits[0])
     } else {
-        Workspace::open(&root, repo, job.card, base)?
-    };
+        Workspace::open(&root, repo, job.card, base)
+    }
+    .map_err(|_| ExecutionStage("worktree (before model turn): check workspace availability"))?;
     let mut checked = None;
     if job.kind == "integration" {
         for commit in &job.commits {
             heartbeat()?;
-            workspace.cherry_pick(commit)?;
+            workspace.cherry_pick(commit).map_err(|_| {
+                ExecutionStage(
+                    "integration (before model turn): inspect the retained worktree for conflicts",
+                )
+            })?;
         }
         checked = Some(git_head(workspace.path())?);
     } else if job.kind == "verification" {
@@ -267,9 +296,16 @@ fn perform(
         );
         ensure_clean(workspace.path())?;
     }
-    let mut result = parse_result(&answer, &job.kind, &job.session)?;
+    let mut result = parse_result(&answer, &job.kind, &job.session).map_err(|_| {
+        ExecutionStage(
+            "result-invalid (after model turn): expected a summary and a job-specific verdict",
+        )
+    })?;
     if job.kind == "implementation" {
-        result["commit"] = Value::String(workspace.commit("Pandaemon implementation")?);
+        let commit = workspace.commit("Pandaemon implementation").map_err(|_| {
+            ExecutionStage("commit (after model turn): inspect the retained worktree and Git state")
+        })?;
+        result["commit"] = Value::String(commit);
         heartbeat()?;
     } else if let Some(commit) = checked {
         result["commit"] = Value::String(commit);
@@ -324,7 +360,7 @@ fn process_claim(
                 return Ok(true);
             }
             let _ = send(
-                json!({"op":"release","session":session,"blocked":true,"reason":"delivery outcome requires reconciliation"}),
+                json!({"op":"release","session":session,"blocked":true,"reason":"delivery (after model turn): reconcile the board outcome and retained execution marker before retrying"}),
             );
         }
         Err(_)
@@ -341,11 +377,13 @@ fn process_claim(
             }
             eprintln!("{reason}; retry scheduled");
         }
-        Err(_) => {
-            eprintln!("worker execution requires reconciliation");
-            let _ = send(
-                json!({"op":"release","session":session,"blocked":true,"reason":"worker execution requires reconciliation"}),
+        Err(error) => {
+            let reason = format!(
+                "{}; reconcile retained execution state before retrying",
+                execution_diagnostic(&error)
             );
+            eprintln!("{reason}");
+            let _ = send(json!({"op":"release","session":session,"blocked":true,"reason":reason}));
         }
     }
     Ok(false)
@@ -1140,6 +1178,66 @@ mod tests {
         assert_eq!(requests.last().unwrap()["blocked"], true);
         Ok(())
     }
+    #[test]
+    fn native_turn_failure_blocks_with_only_allowlisted_diagnostic_and_keeps_edits() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let job = claim(41, "implementation", json!([]));
+        let mut requests = Vec::new();
+        let mut retained = None;
+        let mut send = |value| {
+            requests.push(value);
+            Ok(json!({}))
+        };
+        let delivered = process_claim(
+            &home,
+            &repo,
+            &base,
+            job.clone(),
+            &mut |path, _, _, _| {
+                fs::write(path.join("edit"), "already edited")?;
+                retained = Some(path.to_owned());
+                Err(anyhow::Error::new(crate::native::Diagnostic::new(
+                    "malformed-frame",
+                    7,
+                    "provider reply was not a valid frame",
+                ))
+                .context("provider-body /secret/path prompt-sentinel private-token"))
+            },
+            &mut send,
+        )?;
+        assert!(!delivered);
+        let pending = marker(&home, 41);
+        let marker_state = fs::read(&pending)?;
+        let retained = retained.unwrap();
+        assert_eq!(fs::read_to_string(retained.join("edit"))?, "already edited");
+        assert_eq!(git_head(&retained)?, base);
+        assert!(!requests.iter().any(|r| r["op"] == "deliver"));
+        let release = requests.last().unwrap();
+        assert_eq!(release["op"], "release");
+        assert_eq!(release["blocked"], true);
+        let reason = release["reason"].as_str().unwrap();
+        assert!(reason.contains("malformed-frame (turn 7)"));
+        for sentinel in [
+            "provider-body",
+            "/secret/path",
+            "prompt-sentinel",
+            "private-token",
+        ] {
+            assert!(!reason.contains(sentinel));
+        }
+        assert!(!process_claim(
+            &home,
+            &repo,
+            &base,
+            job,
+            &mut |_, _, _, _| panic!("pending execution must not run"),
+            &mut |_| Ok(json!({}))
+        )?);
+        assert_eq!(fs::read(&pending)?, marker_state);
+        assert_eq!(fs::read_to_string(retained.join("edit"))?, "already edited");
+        Ok(())
+    }
+
     #[test]
     fn uncertain_delivery_remains_quarantined() -> Result<()> {
         let (_temp, home, repo, base) = fixture();

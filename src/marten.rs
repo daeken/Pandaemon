@@ -290,6 +290,51 @@ fn curl_config(prepared: &Prepared) -> Result<String> {
     Ok(config)
 }
 
+// Retry decisions use typed, allowlisted failures, never provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderFailure {
+    Credentials,
+    Transient,
+    Malformed,
+    Transport,
+    Response,
+    Refused,
+    SizeLimit,
+}
+
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Credentials => "provider credentials unavailable or unsafe",
+            Self::Transient => "temporary provider transport failure",
+            Self::Malformed => "invalid provider response framing",
+            Self::Transport => "provider transport failed",
+            Self::Response => "provider did not complete the request",
+            Self::Refused => "provider refused the request",
+            Self::SizeLimit => "provider response exceeded the size limit",
+        })
+    }
+}
+impl std::error::Error for ProviderFailure {}
+
+fn transport_exit(code: Option<i32>) -> ProviderFailure {
+    match code {
+        // DNS, connect, partial transfer, timeout, empty reply, send/receive.
+        // Do not retry certificate/configuration errors or signals.
+        Some(6 | 7 | 18 | 28 | 52 | 55 | 56) => ProviderFailure::Transient,
+        Some(63) => ProviderFailure::SizeLimit,
+        _ => ProviderFailure::Transport,
+    }
+}
+
+fn http_failure(code: &[u8]) -> ProviderFailure {
+    match code {
+        b"408" | b"429" | b"500" | b"502" | b"503" | b"504" => ProviderFailure::Transient,
+        b"401" | b"403" => ProviderFailure::Credentials,
+        _ => ProviderFailure::Response,
+    }
+}
+
 fn transport(prepared: &Prepared) -> Result<Vec<u8>> {
     transport_with_heartbeat(prepared, &mut || Ok(()))
 }
@@ -329,12 +374,11 @@ fn transport_with_heartbeat(
     let position = output
         .windows(marker.len())
         .rposition(|w| w == marker)
-        .ok_or_else(|| anyhow::anyhow!("provider response was invalid"))?;
+        .ok_or(ProviderFailure::Malformed)?;
     let code = &output[position + marker.len()..];
-    ensure!(
-        code == b"200",
-        "provider returned an unsuccessful HTTP status"
-    );
+    if code != b"200" {
+        return Err(http_failure(code).into());
+    }
     output.truncate(position);
     Ok(output)
 }
@@ -347,9 +391,7 @@ fn run_transport(
     interval: Duration,
     heartbeat: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let mut child = command
-        .spawn()
-        .map_err(|_| anyhow::anyhow!("provider transport unavailable"))?;
+    let mut child = command.spawn().map_err(|_| ProviderFailure::Transport)?;
     let mut input = child.stdin.take().expect("piped stdin");
     let output = child.stdout.take().expect("piped stdout");
     thread::scope(|scope| {
@@ -369,7 +411,8 @@ fn run_transport(
                         heartbeat()?;
                         next_beat = Instant::now() + interval;
                     }
-                    _ => bail!("provider response exceeded the size limit or could not be read"),
+                    Ok(Ok(_)) => return Err(ProviderFailure::SizeLimit.into()),
+                    _ => return Err(ProviderFailure::Transport.into()),
                 }
             };
             // Normally EOF and child exit are adjacent; don't block the lease
@@ -377,7 +420,7 @@ fn run_transport(
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        ensure!(status.success(), "provider transport failed");
+                        ensure!(status.success(), transport_exit(status.code()));
                         break;
                     }
                     Ok(None) => {
@@ -389,12 +432,12 @@ fn run_transport(
                             thread::sleep(remaining.min(Duration::from_millis(20)));
                         }
                     }
-                    Err(_) => bail!("provider transport failed"),
+                    Err(_) => return Err(ProviderFailure::Transport.into()),
                 }
             }
             ensure!(
                 matches!(writer.join(), Ok(Ok(()))),
-                "provider transport failed"
+                ProviderFailure::Transport
             );
             Ok(output)
         })();
@@ -427,20 +470,21 @@ pub(crate) fn worker_openai(
     {
         use std::os::unix::fs::MetadataExt;
         let meta = fs::symlink_metadata(secrets.join("openai.json"))
-            .map_err(|_| anyhow::anyhow!("OpenAI credential storage is unavailable"))?;
+            .map_err(|_| ProviderFailure::Credentials)?;
         ensure!(
             meta.is_file() && meta.nlink() == 1,
-            "OpenAI credential record must be a single-link regular file"
+            ProviderFailure::Credentials
         );
     }
-    let prepared = prepare_openai(secrets, instructions, input)?;
+    let prepared =
+        prepare_openai(secrets, instructions, input).map_err(|_| ProviderFailure::Credentials)?;
     let token = prepared
         .header
         .strip_prefix("Authorization: Bearer ")
         .expect("OpenAI bearer header");
     ensure!(
         !contains_value(&prepared.body, token),
-        "worker input contains provider credential"
+        ProviderFailure::Credentials
     );
     let raw = transport_with_heartbeat(&prepared, heartbeat)?;
     let text = parse_openai(&raw)?["text"]
@@ -449,16 +493,16 @@ pub(crate) fn worker_openai(
         .to_owned();
     ensure!(
         !text.contains(token)
-            && !serde_json::from_str::<Value>(&text)
-                .is_ok_and(|value| contains_value(&value, token)),
-        "worker response contains provider credential"
+            && !serde_json::Deserializer::from_str(&text)
+                .into_iter::<Value>()
+                .any(|frame| frame.is_ok_and(|value| contains_value(&value, token))),
+        ProviderFailure::Credentials
     );
     Ok(text)
 }
 
 fn parse_openai(raw: &[u8]) -> Result<Value> {
-    let stream =
-        std::str::from_utf8(raw).map_err(|_| anyhow::anyhow!("OpenAI response was invalid"))?;
+    let stream = std::str::from_utf8(raw).map_err(|_| ProviderFailure::Malformed)?;
     let mut text = String::new();
     let mut final_text = String::new();
     let mut complete = false;
@@ -471,19 +515,16 @@ fn parse_openai(raw: &[u8]) -> Result<Value> {
         if data.is_empty() || data == "[DONE]" {
             continue;
         }
-        let v: Value = serde_json::from_str(&data)
-            .map_err(|_| anyhow::anyhow!("OpenAI response was invalid"))?;
+        let v: Value = serde_json::from_str(&data).map_err(|_| ProviderFailure::Malformed)?;
         match v["type"].as_str().unwrap_or("") {
-            "response.output_text.delta" => text.push_str(
-                v["delta"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("OpenAI response was invalid"))?,
-            ),
+            "response.output_text.delta" => {
+                text.push_str(v["delta"].as_str().ok_or(ProviderFailure::Malformed)?)
+            }
             "response.refusal.delta" | "response.refusal.done" => {
-                bail!("OpenAI refused the request")
+                bail!(ProviderFailure::Refused)
             }
             "response.failed" | "response.incomplete" | "error" => {
-                bail!("OpenAI did not complete the request")
+                bail!(ProviderFailure::Response)
             }
             "response.output_item.done" => extract_text(&v["item"], &mut final_text)?,
             "response.completed" => {
@@ -506,26 +547,24 @@ fn parse_openai(raw: &[u8]) -> Result<Value> {
         }
         ensure!(
             text.len() <= MAX_BODY && final_text.len() <= MAX_BODY,
-            "OpenAI response exceeds the size limit"
+            ProviderFailure::SizeLimit
         );
     }
-    ensure!(complete, "OpenAI stream ended before completion");
+    ensure!(complete, ProviderFailure::Transient);
     if text.is_empty() {
         text = final_text;
     }
-    ensure!(!text.trim().is_empty(), "OpenAI returned an empty response");
+    ensure!(!text.trim().is_empty(), ProviderFailure::Malformed);
     Ok(json!({"text":text}))
 }
 fn extract_text(item: &Value, result: &mut String) -> Result<()> {
     if let Some(parts) = item["content"].as_array() {
         for part in parts {
             match part["type"].as_str().unwrap_or("") {
-                "refusal" => bail!("OpenAI refused the request"),
-                "output_text" => result.push_str(
-                    part["text"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("OpenAI response was invalid"))?,
-                ),
+                "refusal" => bail!(ProviderFailure::Refused),
+                "output_text" => {
+                    result.push_str(part["text"].as_str().ok_or(ProviderFailure::Malformed)?)
+                }
                 _ => {}
             }
         }
@@ -739,6 +778,39 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn only_allowlisted_wire_failures_are_temporary() -> Result<()> {
+        for code in [6, 7, 18, 28, 52, 55, 56] {
+            assert_eq!(transport_exit(Some(code)), ProviderFailure::Transient);
+        }
+        for code in [2, 3, 23, 35, 60] {
+            assert_eq!(transport_exit(Some(code)), ProviderFailure::Transport);
+        }
+        assert_eq!(transport_exit(None), ProviderFailure::Transport);
+        assert_eq!(transport_exit(Some(63)), ProviderFailure::SizeLimit);
+        for code in [b"408", b"429", b"500", b"502", b"503", b"504"] {
+            assert_eq!(http_failure(code), ProviderFailure::Transient);
+        }
+        assert_eq!(http_failure(b"401"), ProviderFailure::Credentials);
+        assert_eq!(http_failure(b"403"), ProviderFailure::Credentials);
+        assert_eq!(http_failure(b"400"), ProviderFailure::Response);
+        assert_eq!(
+            http_failure(b"429 token-sentinel"),
+            ProviderFailure::Response
+        );
+
+        // Exercise classification of an actual subprocess failure, without curl/network.
+        let mut child = Command::new("/bin/sh");
+        child
+            .args(["-c", "exit 28"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let error =
+            run_transport(&mut child, "", Duration::from_millis(5), &mut || Ok(())).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ProviderFailure::Transient));
+        Ok(())
+    }
+
+    #[test]
     fn worker_uses_heartbeat_to_cancel_a_pending_transport() {
         let mut child = Command::new("/bin/sleep");
         child.arg("30").stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -769,14 +841,11 @@ mod tests {
             &mut || Ok(()),
         )
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "worker input contains provider credential"
-        );
+        assert_eq!(error.downcast_ref(), Some(&ProviderFailure::Credentials));
         fs::rename(dir.path().join("openai.json"), dir.path().join("other"))?;
         std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("openai.json"))?;
         let error = worker_openai(dir.path(), "test", &[], &mut || Ok(())).unwrap_err();
-        assert!(error.to_string().contains("single-link regular file"));
+        assert_eq!(error.downcast_ref(), Some(&ProviderFailure::Credentials));
         Ok(())
     }
 
@@ -784,12 +853,20 @@ mod tests {
     fn validated_protocols_fail_closed() -> Result<()> {
         let stream = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
         assert_eq!(parse_openai(stream)?["text"], "hello");
-        assert!(
-            parse_openai(
-                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
-            )
-            .is_err()
-        );
+        let partial = parse_openai(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        )
+        .unwrap_err();
+        assert_eq!(partial.downcast_ref(), Some(&ProviderFailure::Transient));
+        let invalid = parse_openai(b"data: {malformed sentinel}\n\n").unwrap_err();
+        assert_eq!(invalid.downcast_ref(), Some(&ProviderFailure::Malformed));
+        assert!(!invalid.to_string().contains("sentinel"));
+        let refusal = parse_openai(
+            b"data: {\"type\":\"response.refusal.done\",\"refusal\":\"sentinel\"}\n\n",
+        )
+        .unwrap_err();
+        assert_eq!(refusal.downcast_ref(), Some(&ProviderFailure::Refused));
+        assert!(!refusal.to_string().contains("sentinel"));
         assert!(parse_openai(b"data: {\"type\":\"response.failed\",\"error\":{\"message\":\"synthetic secret\"}}\n\n").unwrap_err().to_string().find("synthetic secret").is_none());
         assert_eq!(
             parse_deepseek(
