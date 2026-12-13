@@ -6,6 +6,7 @@ struct PandaemonApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
         WindowGroup { MainView().environmentObject(store).frame(minWidth: 850, minHeight: 560) }
+        Settings { ProviderSettings() }
     }
 }
 
