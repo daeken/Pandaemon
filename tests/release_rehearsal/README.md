@@ -26,10 +26,18 @@ test release_rehearsal::handover_bad_trial_then_verified_ship_on_same_board ... 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 23.82s
 ```
 
+## Gap 2 follow-up: guarded release graph
+
+The wrapper also creates a separate disposable board with `feature --release`. It rejects wrong build and approval pins, the wrong verification kind/commit/verdict, and an approval that did not create the release graph. A low-level deployment of the same source SHA may be promoted, but it cannot close the guarded release card without the evidence-bound deployment ID from `ship`. The subsequent verified `ship` promotes the pinned fixture build, imports the confirmation, and records the exact integration, verification and `work-graph` product IDs and revisions on the release result. This remains a fixture build, not the real self-build in gap 1.
+
+2026-12-13 follow-up: both sandboxed tests passed (25.69 s). Guarded fixture card #9 confirmed `d4ac8cd2b8c08dd363137ae06990858aba81e7f5` with plan product 1, approval product 3 and verification product 6. The disposable bootstrap failure/recovery test also passed unchanged.
+
+`ship` and the imported result now use the same board-side evidence resolver. `ship` requires a server that supports the evidence query, and guarded confirmation requires the updated receiving server. The supervisor protocol and journal format are unchanged.
+
 ## Gaps before treating this as a handover pass
 
 1. **A real self-build:** The bad artifact is a test fault on the manual staging path, not an output of verified `ship`. The good verified revision builds a launcher, not a changed Rust server or Mac client. The observed count changes because a card closes, not because the new deployment introduced the count feature. Repeat with two pinned builds of Pandaemon itself in a disposable checkout: a controlled trial-only failure and a verified count change with a checked truth table. Record candidate digests, source SHAs, review/verification product IDs and the exact before/after board row. Keep end-to-end fixture evidence distinct from the real self-build gate.
-2. **General release graph:** This rehearsal uses the built-in bootstrap graph. The guarded `feature --release` definition adds a `work-graph` dependency, while `self_deploy::evidence` requires exactly two dependencies and `runtime::recovery::confirm` expects dependency payloads to carry the build SHA. Add a guarded-graph regression and make the release submission and import use the same typed selection of exact build/check inputs, validating other dependencies separately.
+2. **General release graph:** Covered in the disposable guarded regression above.
 3. **Visible diagnostics link:** The release history carries a working local log reference, not proof of a clickable Mac link. `EventRow` renders the deployment ID but not its receipt details; `StatusSummary` renders a log path as selectable text. Add a receipt view to card history with outcome, reason, digest and an open-log action resolved under the configured home. Verify that the failed receipt and log remain visible and openable after a good promotion. Test path containment before opening a receipt-supplied path.
 4. **Mac rendering and the specific descendant:** The test reads the same CLI board data the client consumes; it does not open a window. The closed-card answer correctly cites saved evidence but explicitly cannot reconstruct a specific historical case without evidence for that case. Add an unsigned, private-home Mac client test of the same board after promotion, and include a stable case ID/board revision with the descendant, result and rule in the verification evidence if a case-specific answer is required.
 

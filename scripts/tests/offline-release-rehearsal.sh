@@ -34,4 +34,4 @@ cd "$root/work"
         (deny file-read* (require-all (subpath (param "OPERATOR_HOME"))
             (require-not (subpath (param "SOURCE"))) (require-not (subpath (param "TOOLCHAIN")))))' \
     "$toolchain_bin/cargo" test --offline --locked --manifest-path "$source_root/Cargo.toml" \
-    --test recovery release_rehearsal::handover_bad_trial_then_verified_ship_on_same_board -- --exact --nocapture
+    --test recovery release_rehearsal:: -- --nocapture

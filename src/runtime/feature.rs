@@ -11,7 +11,7 @@ pub struct Brief {
     #[serde(default)]
     acceptance_checks: Vec<String>,
     #[serde(default)]
-    release: bool,
+    pub(super) release: bool,
 }
 
 struct Step<'a> {
@@ -178,7 +178,7 @@ pub fn check_pair(job: &Job, inputs: &[Product]) -> Result<()> {
     Ok(())
 }
 
-fn one_input<'a>(inputs: &'a [Product], names: &[&str]) -> Result<&'a Product> {
+pub(super) fn one_input<'a>(inputs: &'a [Product], names: &[&str]) -> Result<&'a Product> {
     let mut matches = inputs.iter().filter(|p| names.contains(&p.name.as_str()));
     let input = matches
         .next()
