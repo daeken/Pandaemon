@@ -3,7 +3,8 @@
 //! leave a durable marker and are blocked for explicit reconciliation.
 mod scope_facts;
 use crate::runtime::scope::{
-    AuditRejection, HOSTED_DEPENDENCIES, ScopeGaps, validate_integration, verify_git_evidence,
+    AuditRejection, GAP_REASON_INSTRUCTIONS, HOSTED_DEPENDENCIES, ScopeGaps,
+    validate_native_integration, verify_git_evidence,
 };
 use crate::{local, protocol::Request};
 use anyhow::{Context, Result, bail, ensure};
@@ -229,7 +230,7 @@ fn feature_instructions(job: &Job) -> &'static str {
 }
 
 fn prompt(job: &Job, commit: Option<&str>) -> Result<String> {
-    prompt_with_feedback(job, commit, None, AuditChecks::default(), "")
+    prompt_with_feedback(job, commit, None, AuditChecks::default(), None)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -243,7 +244,7 @@ fn prompt_with_feedback(
     commit: Option<&str>,
     feedback: Option<&AuditRejection>,
     checks: AuditChecks<'_>,
-    diff_facts: &str,
+    diff_facts: Option<&scope_facts::Facts>,
 ) -> Result<String> {
     let feedback = feedback.map(|reason| format!("\nThe previous final audit was rejected: {reason}. Re-read the relevant committed files on this same checkout. Count lines from 1 and quote a verbatim, single-line substring (no ellipses). Return a complete replacement JSON audit against every original criterion. If behavior or committed verification is not established, or a required run cannot be fulfilled by the approved hosted profile, report gap instead of inventing evidence. Do not change any files.")).unwrap_or_default();
     let revision = commit.map(|c| format!("\nThe exact checkout revision is {c}. Keep the checked revision in your evidence.\n")).unwrap_or_default();
@@ -272,15 +273,17 @@ fn prompt_with_feedback(
         required,
         test_facts,
     );
+    if feature_job(job) && job.kind == "integration" {
+        prompt.push('\n');
+        prompt.push_str(GAP_REASON_INSTRUCTIONS);
+    }
     let context = serde_json::to_string(&job.input)?;
     const CONTEXT_HEADER: &str = "\nWork context:\n";
     // Advisory facts must not make an otherwise valid native audit oversized.
     let room = crate::native::MAX_PROMPT
         .saturating_sub(prompt.len() + CONTEXT_HEADER.len() + context.len());
-    if diff_facts.len() <= room {
-        prompt.push_str(diff_facts);
-    } else if scope_facts::UNAVAILABLE.len() <= room {
-        prompt.push_str(scope_facts::UNAVAILABLE);
+    if let Some(facts) = diff_facts {
+        prompt.push_str(&facts.render(room));
     }
     prompt.push_str(CONTEXT_HEADER);
     prompt.push_str(&context);
@@ -414,14 +417,19 @@ fn run_integration_audit(
         heartbeat()?;
         check_checkout()?;
         let facts =
-            diff_facts.get_or_insert_with(|| scope_facts::prompt(path, base, commit, &job.session));
-        let prompt = prompt_with_feedback(job, Some(commit), feedback.as_ref(), checks, facts)?;
+            diff_facts.get_or_insert_with(|| scope_facts::gather(path, base, commit, &job.session));
+        let prompt =
+            prompt_with_feedback(job, Some(commit), feedback.as_ref(), checks, Some(facts))?;
         let answer = invoke(path, &prompt, false, heartbeat)?;
         heartbeat()?;
         check_checkout()?;
         let validation = (|| -> Result<Value> {
             let mut result = parse_result(&answer, job)?;
-            validate_integration(&job.input["feature_criteria"], &result, checks.required_ci)?;
+            validate_native_integration(
+                &job.input["feature_criteria"],
+                &result,
+                checks.required_ci,
+            )?;
             result["commit"] = json!(commit);
             if result.to_string().len() > 65536 {
                 return Err(AuditRejection::new("result exceeds 65536 bytes; use shorter evidence and excerpts without omitting any criterion").into());
@@ -1096,15 +1104,43 @@ mod tests {
 
     #[test]
     fn supplementary_facts_never_displace_required_prompt_context() -> Result<()> {
-        let mut job = parse_job(claim(40, "review", json!([])))?;
+        let (_temp, _, path, head) = fixture();
+        let mut assignment = claim(
+            40,
+            "integration",
+            json!([
+                {"name":"implementation","payload":json!({"commit":head}).to_string()}
+            ]),
+        );
+        assignment["job"]["feature"] = json!({"title":"Deliver the full behavior"});
+        assignment["feature_criteria"] = json!([{"id":"goal","requirement":"Original goal"}]);
+        let mut job = parse_job(assignment)?;
+        let facts = scope_facts::gather(&path, Some(&head), &head, &job.session);
         job.input["context"] = json!("");
-        let overhead = prompt(&job, None)?.len();
-        job.input["context"] = json!("x".repeat(crate::native::MAX_PROMPT - overhead - 1));
-        let original = prompt(&job, None)?;
-        let augmented =
-            prompt_with_feedback(&job, None, None, AuditChecks::default(), "extra facts")?;
-        assert_eq!(original.len(), crate::native::MAX_PROMPT - 1);
-        assert_eq!(augmented, original);
+        let overhead = prompt(&job, Some(&head))?.len();
+        for room in [1, 100, 1024] {
+            job.input["context"] = json!("x".repeat(crate::native::MAX_PROMPT - overhead - room));
+            let original = prompt(&job, Some(&head))?;
+            let augmented = prompt_with_feedback(
+                &job,
+                Some(&head),
+                None,
+                AuditChecks::default(),
+                Some(&facts),
+            )?;
+            assert!(augmented.len() <= crate::native::MAX_PROMPT);
+            assert_eq!(
+                augmented.split_once("\nWork context:\n").unwrap().1,
+                serde_json::to_string(&job.input)?
+            );
+            match room {
+                1 => assert_eq!(augmented, original),
+                100 => {
+                    assert!(augmented.contains("Controller diff scope omitted for prompt budget"))
+                }
+                _ => assert!(augmented.contains("0 of 0 changed paths listed (complete)")),
+            }
+        }
         Ok(())
     }
 
@@ -1381,7 +1417,12 @@ mod tests {
         for (mode, expected_turns, expected_reason) in [
             ("malformed", 2, "return one valid JSON object"),
             ("missing", 2, "cover every original criterion"),
-            ("gap", 1, "reported unresolved coverage"),
+            (
+                "gap",
+                1,
+                "missing_test (criteria: goal): commit targeted verification",
+            ),
+            ("invalid-gap", 2, "For every gap row (including goal)"),
             ("dirty", 1, "not clean"),
             ("lease", 1, "lease lost"),
         ] {
@@ -1412,13 +1453,16 @@ mod tests {
                     assert!(!writable);
                     if turns == 2 {
                         assert!(prompt.contains(expected_reason));
+                        assert!(!prompt.contains("untrusted-reason"));
+                        assert!(!prompt.contains("untrusted-evidence"));
+                        assert!(!prompt.contains("untrusted-summary"));
                     }
                     if mode == "dirty" {
                         fs::write(path.join("unexpected"), "dirty\n")?;
                     }
                     Ok(match mode {
                     "missing" => json!({"summary":"No rows","verdict":"delivered","hosted_ci_dependencies":[],"scope_checks":[]}).to_string(),
-                    "gap" => json!({"summary":"Missing requested behavior","verdict":"delivered","hosted_ci_dependencies":[],"scope_checks":[{"id":"goal","status":"gap","evidence":"Not implemented"}]}).to_string(),
+                    "gap" | "invalid-gap" => json!({"summary":"untrusted-summary","verdict":"delivered","hosted_ci_dependencies":[],"scope_checks":[{"id":"goal","status":"gap","evidence":"untrusted-evidence","gap_reason":if mode == "gap" { "missing_test" } else { "untrusted-reason" }}]}).to_string(),
                     _ => "invalid output with a secret".to_string(),
                 })
                 },
@@ -1428,7 +1472,13 @@ mod tests {
                     Ok(())
                 },
             );
-            assert!(result.unwrap_err().to_string().contains(expected_reason));
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected_reason));
+            if matches!(mode, "gap" | "invalid-gap") {
+                let diagnostic = execution_diagnostic(&error);
+                assert!(diagnostic.contains(expected_reason));
+                assert!(!diagnostic.contains("untrusted-"));
+            }
             assert_eq!(turns, expected_turns);
         }
         Ok(())

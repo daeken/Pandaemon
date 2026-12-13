@@ -247,11 +247,23 @@ pub(crate) fn verify_git_evidence(repo: &Path, commit: &str, checks: &Value) -> 
     Ok(())
 }
 
+fn check_rows(checks: &Value) -> Result<&[Value]> {
+    checks.as_array().map(Vec::as_slice).ok_or_else(|| {
+        AuditRejection::new("missing or invalid scope_checks; return an array").into()
+    })
+}
+
+fn parse_check(row: usize, check: Value) -> Result<Check> {
+    serde_json::from_value(check).map_err(|_| AuditRejection::new("invalid row shape; use id, status (covered or gap), evidence, and for covered rows in integration, behavior and verification objects with path, line (1-based integer), and excerpt").at(row).into())
+}
+
 fn parse_checks(checks: &Value) -> Result<Vec<Check>> {
-    let rows = checks
-        .as_array()
-        .ok_or_else(|| AuditRejection::new("missing or invalid scope_checks; return an array"))?;
-    rows.iter().enumerate().map(|(row, check)| serde_json::from_value(check.clone()).map_err(|_| AuditRejection::new("invalid row shape; use id, status (covered or gap), evidence, and for covered rows in integration, behavior and verification objects with path, line (1-based integer), and excerpt").at(row).into())).collect()
+    check_rows(checks)?
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(row, check)| parse_check(row, check))
+        .collect()
 }
 
 pub(crate) fn safe_criterion_id(id: &str) -> bool {
@@ -329,7 +341,11 @@ pub(crate) fn validate_integration(
     let criteria: Vec<Criterion> = serde_json::from_value(criteria.clone())
         .map_err(|_| AuditRejection::new("invalid trusted integration criteria"))?;
     require_coverage(&criteria, &result["scope_checks"])?;
-    let dependencies = hosted_dependencies(&criteria, result)?;
+    require_bindings(&criteria, result, required_ids)
+}
+
+fn require_bindings(criteria: &[Criterion], result: &Value, required_ids: &[String]) -> Result<()> {
+    let dependencies = hosted_dependencies(criteria, result)?;
     let missing: Vec<_> = required_ids
         .iter()
         .filter(|id| !dependencies.iter().any(|dep| dep.criterion_id == **id))
@@ -348,11 +364,116 @@ pub(super) fn check_coverage(criteria: &[Criterion], checks: &Value) -> Result<b
     Ok(coverage_gaps(criteria, checks)?.is_empty())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GapReason {
+    MissingBehavior,
+    MissingTest,
+    UnverifiableScope,
+    UnsupportedExecution,
+}
+
+impl GapReason {
+    const ALL: [Self; 4] = [
+        Self::MissingBehavior,
+        Self::MissingTest,
+        Self::UnverifiableScope,
+        Self::UnsupportedExecution,
+    ];
+
+    fn diagnostic(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::MissingBehavior => (
+                "missing_behavior",
+                "implement the missing requested behavior",
+            ),
+            Self::MissingTest => (
+                "missing_test",
+                "commit targeted verification of the requested outcome",
+            ),
+            Self::UnverifiableScope => (
+                "unverifiable_scope",
+                "clarify the outcome or identify direct committed evidence",
+            ),
+            Self::UnsupportedExecution => (
+                "unsupported_execution",
+                "arrange verification that meets the original execution requirement",
+            ),
+        }
+    }
+}
+
+pub(crate) const GAP_REASON_INSTRUCTIONS: &str = "For every gap row (including goal), include exactly one gap_reason string: missing_behavior if requested behavior is absent or partial; missing_test if targeted committed verification is absent or insufficient; unverifiable_scope if you cannot determine the required outcome or establish coverage from available committed evidence; unsupported_execution if the required run is not established and the exact hosted profile cannot satisfy it. Pick the primary blocker for that exact criterion. Omit gap_reason on covered rows.";
+
+/// Gap classifications are native-only and never reach a successful delivery.
+/// The generic server and retained-result validators keep their existing schema.
+pub(crate) fn validate_native_integration(
+    criteria: &Value,
+    result: &Value,
+    required_ids: &[String],
+) -> Result<()> {
+    let criteria: Vec<Criterion> = serde_json::from_value(criteria.clone())
+        .ok()
+        .filter(|criteria: &Vec<Criterion>| criteria.iter().all(|c| safe_criterion_id(&c.id)))
+        .ok_or_else(|| AuditRejection::new("invalid trusted integration criteria"))?;
+    let rows = check_rows(&result["scope_checks"])?;
+    let mut checks = Vec::new();
+    let mut reasons = Vec::new();
+    for (row, mut value) in rows.iter().cloned().enumerate() {
+        let reason = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("gap_reason"));
+        let check = parse_check(row, value)?;
+        if matches!(check.status, Status::Gap) {
+            let reason = reason
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|code| {
+                    GapReason::ALL
+                        .into_iter()
+                        .find(|reason| reason.diagnostic().0 == code)
+                })
+                .ok_or_else(|| AuditRejection::new(GAP_REASON_INSTRUCTIONS).at(row))?;
+            reasons.push((check.id.clone(), reason));
+        } else if reason.is_some() {
+            return Err(AuditRejection::new("omit gap_reason on covered rows")
+                .at(row)
+                .into());
+        }
+        checks.push(check);
+    }
+    validate_coverage_rows(&criteria, &checks)?;
+    if !reasons.is_empty() {
+        reasons.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+        return Err(ScopeGaps {
+            coverage: AuditRejection::new("reported unresolved coverage"),
+            reasons,
+        }
+        .into());
+    }
+    require_bindings(&criteria, result, required_ids)
+}
+
 #[derive(Debug)]
-pub(crate) struct ScopeGaps(AuditRejection);
+pub(crate) struct ScopeGaps {
+    coverage: AuditRejection,
+    reasons: Vec<(String, GapReason)>,
+}
 impl std::fmt::Display for ScopeGaps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.coverage.fmt(f)?;
+        // Group IDs so even all 33 canonical gaps fit in the release reason.
+        for reason in GapReason::ALL {
+            let ids: Vec<_> = self
+                .reasons
+                .iter()
+                .filter_map(|(id, code)| (*code == reason).then_some(id.as_str()))
+                .collect();
+            if !ids.is_empty() {
+                let (code, action) = reason.diagnostic();
+                write!(f, "; {code} (criteria: {}): {action}", ids.join(", "))?;
+            }
+        }
+        Ok(())
     }
 }
 impl std::error::Error for ScopeGaps {}
@@ -360,15 +481,26 @@ impl std::error::Error for ScopeGaps {}
 pub(super) fn require_coverage(criteria: &[Criterion], checks: &Value) -> Result<()> {
     let gaps = coverage_gaps(criteria, checks)?;
     if !gaps.is_empty() {
-        return Err(
-            ScopeGaps(AuditRejection::new("reported unresolved coverage").for_ids(gaps)).into(),
-        );
+        return Err(ScopeGaps {
+            coverage: AuditRejection::new("reported unresolved coverage").for_ids(gaps),
+            reasons: Vec::new(),
+        }
+        .into());
     }
     Ok(())
 }
 
 fn coverage_gaps(criteria: &[Criterion], checks: &Value) -> Result<Vec<String>> {
     let checks = parse_checks(checks)?;
+    validate_coverage_rows(criteria, &checks)?;
+    Ok(checks
+        .into_iter()
+        .filter(|check| matches!(check.status, Status::Gap))
+        .map(|check| check.id)
+        .collect())
+}
+
+fn validate_coverage_rows(criteria: &[Criterion], checks: &[Check]) -> Result<()> {
     let mut remaining: HashSet<_> = criteria.iter().map(|c| c.id.as_str()).collect();
     for (row, check) in checks.iter().enumerate() {
         if !remaining.remove(check.id.as_str()) {
@@ -393,11 +525,7 @@ fn coverage_gaps(criteria: &[Criterion], checks: &Value) -> Result<Vec<String>> 
         .for_ids(remaining)
         .into());
     }
-    Ok(checks
-        .into_iter()
-        .filter(|check| matches!(check.status, Status::Gap))
-        .map(|check| check.id)
-        .collect())
+    Ok(())
 }
 
 // Only integration finish can stamp this field. The hosted controller checks
@@ -453,6 +581,96 @@ mod tests {
             err.to_string(),
             "reported unresolved coverage (criteria: plan-9)"
         );
+    }
+
+    #[test]
+    fn native_gap_codes_do_not_bypass_row_shape_or_exact_ids() {
+        use serde_json::json;
+        let criteria = json!([{"id":"goal","requirement":"Outcome"},
+            {"id":"plan-1","requirement":"Focused verification"}]);
+        let goal = json!({"id":"goal","status":"gap","evidence":"private-evidence","gap_reason":"missing_test"});
+        let plan = json!({"id":"plan-1","status":"covered","evidence":"Inspected"});
+        for (rows, problem) in [
+            (json!([goal]), "missing IDs (criteria: plan-1)"),
+            (json!([goal, goal, plan]), "unexpected or repeated"),
+            (
+                json!([goal, {"id":"plan-2","status":"covered","evidence":"Inspected"}]),
+                "unexpected or repeated",
+            ),
+            (
+                json!([goal, {"id":"plan-1","status":"covered","evidence":"Inspected","gap_reason":null}]),
+                "omit gap_reason on covered",
+            ),
+            (
+                json!([goal, {"id":"plan-1","status":"covered","evidence":""}]),
+                "evidence must be nonempty",
+            ),
+        ] {
+            let error = validate_native_integration(&criteria, &json!({"scope_checks":rows}), &[])
+                .unwrap_err();
+            assert!(error.is::<AuditRejection>());
+            assert!(error.to_string().contains(problem));
+            assert!(!error.to_string().contains("private-evidence"));
+        }
+        let mut malformed = goal.clone();
+        malformed.as_object_mut().unwrap().remove("gap_reason");
+        for code in [
+            None,
+            Some(Value::Null),
+            Some(json!(["missing_test"])),
+            Some(json!({"missing_test":null})),
+            Some(json!("private-unknown-code")),
+        ] {
+            if let Some(code) = code {
+                malformed["gap_reason"] = code;
+            }
+            let error = validate_native_integration(
+                &criteria,
+                &json!({"scope_checks":[malformed, plan]}),
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.is::<AuditRejection>());
+            assert!(!error.to_string().contains("private-"));
+        }
+        // No diagnostic-only fields are accepted on the original server schema.
+        let result = json!({"scope_checks":[goal, plan]});
+        assert!(
+            validate_integration(&criteria, &result, &[])
+                .unwrap_err()
+                .is::<AuditRejection>()
+        );
+    }
+
+    #[test]
+    fn native_gap_diagnostic_preserves_all_ids_within_release_budget() {
+        use serde_json::json;
+        let checks = vec![String::from("criterion"); 16];
+        let criteria = criteria("untrusted-goal", &checks, &checks);
+        let codes = GapReason::ALL.map(|reason| reason.diagnostic().0);
+        let rows: Vec<_> = criteria.iter().enumerate().rev().map(|(i, criterion)|
+            json!({"id":criterion.id,"status":"gap","evidence":"private-evidence","gap_reason":codes[i % codes.len()]})).collect();
+        let err = validate_native_integration(&json!(criteria), &json!({"scope_checks":rows}), &[])
+            .unwrap_err();
+        assert!(err.is::<ScopeGaps>());
+        let reason = format!(
+            "{}; reconcile retained execution state before retrying",
+            crate::runner::execution_diagnostic(&err)
+        );
+        assert!(reason.len() <= 1024);
+        for code in codes {
+            let (_, group) = reason.split_once(&format!("{code} (criteria: ")).unwrap();
+            let (ids, _) = group.split_once("): ").unwrap();
+            let mut expected: Vec<_> = rows
+                .iter()
+                .filter(|row| row["gap_reason"] == code)
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(ids.split(", ").collect::<Vec<_>>(), expected);
+        }
+        assert!(!reason.contains("untrusted-goal"));
+        assert!(!reason.contains("private-evidence"));
     }
 
     #[test]
