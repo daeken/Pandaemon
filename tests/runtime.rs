@@ -703,6 +703,12 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
         json!({"summary":"checked","verdict":"passed","commit":COMMIT}),
     );
     assert_inputs(&s.claim(steps[3]), &[&integration, &verification, &planned]);
+    assert_eq!(s.card(steps[2])["verification_outcome"], "passed");
+    assert_eq!(s.card(steps[3])["column"], "InProgress");
+    let release_feature = s.card(seed["feature"].as_i64().unwrap());
+    assert_eq!(release_feature["column"], "Backlog");
+    assert_eq!(release_feature["completed_children"], 8);
+    assert_eq!(release_feature["total_children"], 9);
     assert_eq!(s.agent(request), seed);
 
     // A separate feature may pass the first review and stop after verification.
@@ -727,7 +733,65 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     );
     let steps = created(&yes);
     assert_eq!(steps.len(), 3);
-    assert_inputs(&s.claim(steps[0]), &[&spec, &yes, &plan]);
+    let implementation = deliver_simple(
+        &mut s,
+        steps[0],
+        &[&spec, &yes, &plan],
+        json!({"summary":"changed","commit":COMMIT}),
+    );
+    let integration = deliver_simple(
+        &mut s,
+        steps[1],
+        &[&implementation, &yes, &plan, &spec],
+        json!({"summary":"combined","commit":COMMIT,"scope_checks":audited_checks()}),
+    );
+    let check = steps[2];
+    assert!(s.card(check).get("verification_outcome").is_none());
+    deliver_simple(
+        &mut s,
+        check,
+        &[&integration, &yes, &plan, &spec],
+        json!({"summary":"checks passed","verdict":"passed","commit":COMMIT}),
+    );
+    assert_eq!(s.card(check)["verification_outcome"], "passed");
+    let feature = s.card(other["feature"].as_i64().unwrap());
+    assert_eq!(feature["column"], "Backlog");
+    assert_eq!(feature["completed_children"], 6);
+    assert_eq!(feature["total_children"], 6);
+
+    let reopen = |s: &mut Server, id| {
+        let old = s.card(id);
+        s.value(Request::Update {
+            id,
+            expected_revision: old["revision"].as_i64().unwrap(),
+            title: None,
+            pause: None,
+            column: Some("backlog".into()),
+            actor: "Sera".into(),
+        });
+    };
+    reopen(&mut s, steps[1]);
+    assert!(s.card(check).get("verification_outcome").is_none());
+    let revised_build = deliver_simple(
+        &mut s,
+        steps[1],
+        &[&implementation, &yes, &plan, &spec],
+        json!({"summary":"reissued build","commit":COMMIT,"scope_checks":audited_checks()}),
+    );
+    assert_ne!(pair(&integration), pair(&revised_build));
+    // A new product at the same SHA cannot inherit the prior verdict.
+    assert_eq!(s.card(check)["column"], "Done");
+    assert!(s.card(check).get("verification_outcome").is_none());
+    reopen(&mut s, check);
+    assert!(s.card(check).get("verification_outcome").is_none());
+    deliver_simple(
+        &mut s,
+        check,
+        &[&revised_build, &yes, &plan, &spec],
+        json!({"summary":"checks failed","verdict":"failed","commit":COMMIT}),
+    );
+    assert_eq!(s.card(check)["column"], "Done");
+    assert_eq!(s.card(check)["verification_outcome"], "failed");
 }
 
 fn ask(s: &mut Server, id: i64, message: &str) -> Value {

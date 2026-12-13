@@ -10,6 +10,11 @@ struct Waiting: Decodable, Hashable {
     }
 }
 
+struct FeatureBrief: Decodable, Hashable {
+    let id: String
+    let release: Bool?
+}
+
 struct Card: Decodable, Identifiable, Hashable {
     let id: Int
     let parentID: Int?
@@ -24,9 +29,13 @@ struct Card: Decodable, Identifiable, Hashable {
     let waiting: Waiting?
     let kind: String
     let description: String
+    let key: String?
+    let feature: FeatureBrief?
+    let verificationOutcome: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, column, pause, revision, reasons, kind, description, waiting
+        case id, title, column, pause, revision, reasons, kind, description, waiting, key, feature
+        case verificationOutcome = "verification_outcome"
         case parentID = "parent_id"
         case blockedDescendants = "blocked_descendants"
         case completedChildren = "completed_children"
@@ -59,6 +68,9 @@ struct Card: Decodable, Identifiable, Hashable {
         reasons = try values.decodeIfPresent([String].self, forKey: .reasons) ?? []
         kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "card"
         description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+        key = try values.decodeIfPresent(String.self, forKey: .key)
+        feature = try values.decodeIfPresent(FeatureBrief.self, forKey: .feature)
+        verificationOutcome = try values.decodeIfPresent(String.self, forKey: .verificationOutcome)
     }
 
     var waitingReason: String? {
@@ -121,6 +133,34 @@ struct BoardTree {
 
     func children(of id: Int?) -> [Card] { cards.filter { $0.parentID == id } }
     func card(_ id: Int?) -> Card? { cards.first { $0.id == id } }
+
+    // Presentation only: do not move the parent or treat Done as a favorable verdict.
+    func featureProgress(_ parent: Card) -> String? {
+        guard parent.kind == "project", parent.key == "feature", let feature = parent.feature,
+              let total = parent.totalChildren, let done = parent.completedChildren, total > 0 else { return nil }
+        let committed = children(of: parent.id).filter { $0.column != "Ideas" }
+        let verification = committed.filter { $0.kind == "verification" && $0.key == "verify" }
+        // A globally truncated response is fine only if this feature's committed
+        // children are all present; otherwise even uniqueness isn't established.
+        var outcome: String?
+        if committed.count == total, committed.filter({ $0.column == "Done" }).count == done,
+           verification.count == 1, let check = verification.first,
+           check.feature == feature, check.column == "Done" {
+            outcome = check.verificationOutcome
+        }
+        let status: String
+        switch outcome {
+        case "passed": status = "Development verification passed"
+        case "failed": status = "Development verification failed"
+        default:
+            guard done == total else { return nil }
+            status = "All committed children are Done; check their outcomes"
+        }
+        if feature.release == true {
+            return status + ". See the release card for supervised release status."
+        }
+        return status
+    }
     func breadcrumb(_ id: Int?) -> [Card] {
         var result: [Card] = []
         var next = id

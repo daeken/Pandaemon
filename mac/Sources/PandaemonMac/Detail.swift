@@ -22,8 +22,9 @@ struct CardDetail: View {
                                 .disabled(store.busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title == card.title)
                         }
                         Text(card.description.isEmpty ? "No description" : card.description).foregroundColor(.secondary).textSelection(.enabled)
-                        Text("\(card.kind) · \(card.column) · revision \(card.revision)").font(.caption).foregroundColor(.secondary)
+                        Text("\(card.kind) · Column: \(card.column) · revision \(card.revision)").font(.caption).foregroundColor(.secondary)
                         Text(card.childProgressText).font(.callout).foregroundColor(.secondary)
+                        FeatureProgressLabel(card: card)
                         WaitingNotice(card: card)
                         if !card.reasons.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {

@@ -3,6 +3,7 @@
 //! model or generation participates in authorization after the claim.
 pub mod answers;
 mod feature;
+pub use feature::verification_outcome;
 mod plan;
 pub mod recovery;
 pub mod release;

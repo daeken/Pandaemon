@@ -81,7 +81,10 @@ struct MainView: View {
                 Spacer()
                 if let card = store.tree.card(store.currentID) {
                     Button("Board details") { store.select(card.id) }.buttonStyle(.link)
-                    BoardDisplayText(card.childProgressText, style: .subheadline, color: .secondaryLabelColor)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        BoardDisplayText(card.childProgressText, style: .subheadline, color: .secondaryLabelColor)
+                        FeatureProgressLabel(card: card)
+                    }
                     if card.blockedDescendants > 0 { Label("\(card.blockedDescendants) blocked", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
                 }
             }.font(.subheadline)
@@ -149,6 +152,18 @@ struct BoardNotices: View {
     }
 }
 
+struct FeatureProgressLabel: View {
+    @EnvironmentObject private var store: Store
+    let card: Card
+
+    var body: some View {
+        if let progress = store.tree.featureProgress(card) {
+            BoardDisplayText(progress, style: .callout)
+                .accessibilityIdentifier("feature-progress-\(card.id)")
+        }
+    }
+}
+
 struct WaitingNotice: View {
     let card: Card
 
@@ -193,6 +208,7 @@ struct CardTile: View {
                 if card.blockedDescendants > 0 { Label("\(card.blockedDescendants)", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
             }.font(.caption).foregroundColor(.secondary)
             WaitingNotice(card: card)
+            FeatureProgressLabel(card: card)
             HStack {
                 Text(card.childProgressText).font(.caption).foregroundColor(.secondary)
                 Spacer()

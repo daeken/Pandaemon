@@ -166,6 +166,13 @@ impl Server {
         value["blocked_descendants"] = json!(self.board.blocked_descendants(card.id)?);
         value["reasons"] = json!(self.board.eligibility(card.id, now)?.reasons);
         let metadata = pandaemon::runtime::metadata(card.id)?;
+        if metadata["key"] == "verify"
+            && metadata["kind"] == "verification"
+            && metadata["feature"].is_object()
+            && let Some(outcome) = pandaemon::runtime::verification_outcome(&self.board, card)?
+        {
+            value["verification_outcome"] = json!(outcome);
+        }
         let destination = value.as_object_mut().context("card is not an object")?;
         for (key, value) in metadata
             .as_object()

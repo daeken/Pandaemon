@@ -146,6 +146,32 @@ final class BoardHeaderTests: XCTestCase {
         try await expect(window, contains: ["Entire board: 9 cards total", warning, "Visible child"], missing: ["3 omitted", "Operation failed"])
     }
 
+    func testFeatureProgressAppearsOnTileHeaderAndDetail() async throws {
+        let loader = BoardLoader()
+        let cards = [
+            #"{"id":1,"title":"Root"}"#,
+            #"{"id":76,"parent_id":1,"title":"Reviewed change","column":"Backlog","kind":"project","key":"feature","feature":{"id":"fixture","release":false},"completed_children":6,"total_children":6}"#,
+            #"{"id":82,"parent_id":76,"title":"Verification","column":"Done","kind":"verification","key":"verify","feature":{"id":"fixture","release":false},"verification_outcome":"passed"}"#
+        ] + (77...81).map { #"{"id":\#($0),"parent_id":76,"title":"Child","column":"Done"}"# }
+        let json = "{\"cards\":[\(cards.joined(separator: ","))],\"truncated\":0}"
+        loader.enqueue(try JSONDecoder().decode(Board.self, from: Data(json.utf8)))
+        let (store, window) = show(loader)
+        defer { window.close() }
+        let pass = "Development verification passed"
+        try await expect(window, contains: ["Reviewed change", pass]) // Backlog tile
+        XCTAssertEqual(store.tree.card(76)?.column, "Backlog")
+        store.open(76)
+        try await expect(window, contains: ["6 of 6 children complete", pass]) // Feature board header
+        // Host the detail on its own, without invoking the installed history CLI.
+        store.selectedID = 76
+        let detail = NSHostingView(rootView: CardDetail().environmentObject(store))
+        window.contentView = detail
+        try await waitUntil {
+            detail.layoutSubtreeIfNeeded()
+            return labels(in: detail).contains { $0.stringValue == pass && !$0.visibleRect.isEmpty }
+        }
+    }
+
     private func board(cards: Int, total: String?, truncated: Int) throws -> Board {
         let fixtures = [#"{"id":1,"title":"Root"}"#, #"{"id":2,"parent_id":1,"title":"Visible child"}"#]
         let totalField = total.map { ",\"total_cards\":\($0)" } ?? ""

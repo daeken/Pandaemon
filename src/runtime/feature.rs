@@ -153,6 +153,74 @@ pub fn start(board: &mut Board, msg: &Value) -> Result<Value> {
     Ok(json!({"feature":ids[0],"planning":ids[1]}))
 }
 
+/// A display-only verdict from the verification card's latest delivery.
+/// Done by itself is not a pass, and a pass does not record Git promotion or release.
+/// Reopened or edited work and superseded inputs have no current verdict here.
+pub fn verification_outcome(
+    board: &Board,
+    card: &panda_board::Card,
+) -> Result<Option<&'static str>> {
+    if card.column != Column::Done {
+        return Ok(None);
+    }
+    let Some(result) = board.latest_completed_product(card.id)? else {
+        return Ok(None);
+    };
+    if result.kind != "verification" {
+        return Ok(None);
+    }
+    let Some(integrated) = current_verification_build(board, card, &result)? else {
+        return Ok(None);
+    };
+    let result_payload = payload(&result)?;
+    let commit = &payload(&integrated)?["commit"];
+    if commit.as_str().is_none() || result_payload["commit"] != *commit {
+        return Ok(None);
+    }
+    Ok(
+        match (result.name.as_str(), result_payload["verdict"].as_str()) {
+            ("verification-result", Some("passed")) => Some("passed"),
+            ("failed-verification", Some("failed")) => Some("failed"),
+            _ => None,
+        },
+    )
+}
+
+fn current_verification_build(
+    board: &Board,
+    card: &panda_board::Card,
+    result: &Product,
+) -> Result<Option<Product>> {
+    let mut integrated = None;
+    let dependencies = board.dependencies(card.id)?;
+    if result.inputs.len() != dependencies.len() {
+        return Ok(None);
+    }
+    for dependency in dependencies {
+        let panda_board::Dependency::Delivery { card_id, name } = dependency else {
+            return Ok(None);
+        };
+        let Some(input) = board.output(card_id, &name)? else {
+            return Ok(None);
+        };
+        let producer = board.get_card(card_id)?;
+        if !pins(result, &input)
+            || input.card_id != card_id
+            || producer.parent_id != card.parent_id
+            || producer.column != Column::Done
+        {
+            return Ok(None);
+        }
+        if name == "integrated-revision" {
+            if integrated.is_some() || input.kind != "integration" {
+                return Ok(None);
+            }
+            integrated = Some(input);
+        }
+    }
+    Ok(integrated)
+}
+
 pub fn check_pair(job: &Job, inputs: &[Product]) -> Result<()> {
     if !matches!(
         job.kind.as_str(),

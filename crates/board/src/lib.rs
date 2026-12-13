@@ -717,6 +717,24 @@ impl Board {
         .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The final product of a Done card's latest attempt at its current revision.
+    /// Earlier named output bindings can survive a reopen and a different outcome.
+    pub fn latest_completed_product(&self, card_id: Id) -> Result<Option<Product>> {
+        let id = self
+            .conn
+            .query_row(
+                "SELECT p.id FROM cards c JOIN claims a ON a.card_id=c.id
+             JOIN products p ON p.card_id=c.id AND p.generation=a.generation
+             WHERE c.id=?1 AND c.column_name='done' AND a.ended=1 AND a.card_revision=c.revision
+             AND a.generation=(SELECT MAX(generation) FROM claims WHERE card_id=c.id)
+             ORDER BY p.id DESC LIMIT 1",
+                [card_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map(|id| get_product(&self.conn, id)).transpose()
+    }
+
     pub fn get_product(&self, id: Id) -> Result<Product> {
         get_product(&self.conn, id)
     }

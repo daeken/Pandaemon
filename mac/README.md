@@ -18,6 +18,8 @@ Jev and DeepSeek are optional. Paste a key into its masked field and choose **Sa
 
 Select a project from the Pandaemon menu, open cards to explore their boards, and use the breadcrumb to return. Select a card title to edit its title, pause level and eligible column, inspect its history or ask about its work. Board details make those controls available on the current board itself. Add creates Ideas or Backlog cards under the current board. Refresh is automatic every 15 seconds and also available in the toolbar. If the CLI or service is unavailable, the last successfully loaded board remains visible with an error.
 
+Reviewed features keep their saved column. On the tile, board header and in details, the app reports the recorded development verification outcome when the matching verification card and all committed direct children are present in the board response. Otherwise, if server counts show all committed children are Done, it reports that fact without treating Done as a pass. Older servers without the verdict field use this same fallback. Neither message establishes Git promotion or deployment. For a feature that requests a supervised release, consult the separate release card and its receipt.
+
 The empty state offers **Bootstrap Pandaemon** when the local CLI supports `bootstrap`; the board continues to poll while the initial release starts. History, answers and deployment status show summaries, with full JSON available in a disclosure. If an older CLI does not support a command, the app displays its error. The client is a local, single-user development build. It does not install a login job.
 
 ## Ask about closed work
