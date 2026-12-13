@@ -19,3 +19,11 @@ Jev and DeepSeek are optional. Paste a key into its masked field and choose **Sa
 Select a project from the Pandaemon menu, open cards to explore their boards, and use the breadcrumb to return. Select a card title to edit its title, pause level and eligible column, inspect its history or ask about its work. Board details make those controls available on the current board itself. Add creates Ideas or Backlog cards under the current board. Refresh is automatic every 15 seconds and also available in the toolbar. If the CLI or service is unavailable, the last successfully loaded board remains visible with an error.
 
 The empty state offers **Bootstrap Pandaemon** when the local CLI supports `bootstrap`; the board continues to poll while the initial release starts. History, answers and deployment status show summaries, with full JSON available in a disclosure. If an older CLI does not support a command, the app displays its error. The client is a local, single-user development build. It does not install a login job.
+
+## Ask about closed work
+
+On a completed implementation card, open **Ask** and submit a question, or run `panda ask CARD --message 'Why did that descendant count?'`. This uses the selected local Pandaemon home and needs an active server with citation support. No provider login, network access, or new worker attempt is needed. The CLI returns JSON with `question` and `answer` transcript events; `answer.payload.answer` is readable text and `answer.payload.trace` (version 1) contains the exact product IDs, revisions, input links, and published results used in the answer.
+
+In the app, follow a citation to see the saved result and the source card’s history, even if that card wasn't in the board snapshot. Find saved replies under **History → Recorded answer**. The question and citation trail are saved as a separate local fork; older activity can be omitted from the bounded History view. Older servers can still show a text answer without navigable citations.
+
+Ask reports the rule and verification that were actually published. It does not open external report URLs, rerun checks, or reconstruct the historical board. If the evidence doesn't document the named descendant, the answer cannot establish why it counted. Missing or omitted evidence is labeled; a failed check is not a pass.

@@ -15,6 +15,18 @@ final class PandaemonMacTests: XCTestCase {
         XCTAssertEqual(tree.card(2)?.reasons, ["waiting"])
     }
 
+    func testRecordedCitationPreservesExactSourceAddressAndResult() throws {
+        let raw = #"{"card_id":543,"product_id":1234,"revision":2,"name":"verification-result","result":{"summary":"Fixture passed","commit":"bbbb","verdict":"passed","evidence":{"command":"cargo test"}}}"#
+        let citation = try XCTUnwrap(EvidenceCitation(JSONSnapshot(raw).object))
+        XCTAssertEqual(citation.cardID, 543)
+        XCTAssertEqual(citation.id, 1234)
+        XCTAssertEqual(citation.revision, 2)
+        XCTAssertEqual(citation.address, "Card #543 · product 1234 · revision 2")
+        XCTAssertEqual(citation.result["commit"] as? String, "bbbb")
+        XCTAssertEqual(JSONSnapshot.fields(citation.result["evidence"])["command"] as? String, "cargo test")
+        XCTAssertNil(EvidenceCitation(["card_id": 543, "product_id": 1234]))
+    }
+
     func testCLIUsesArgumentsWithoutShellAndForwardsHome() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

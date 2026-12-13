@@ -59,6 +59,8 @@ struct CardDetail: View {
                             else { HistoryView(raw: store.history) }
                         } else {
                             Text("Ask this card about its work").font(.subheadline)
+                            Text("Answers use local, published evidence from closed implementation work. No provider is called.")
+                                .font(.caption).foregroundColor(.secondary)
                             TextEditor(text: $message).font(.body).frame(minHeight: 85).overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.3)))
                             Button("Ask") { let text = message.trimmingCharacters(in: .whitespacesAndNewlines); store.ask(card.id, message: text) }
                                 .disabled(store.busy || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

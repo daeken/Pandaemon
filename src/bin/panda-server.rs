@@ -238,25 +238,16 @@ impl Server {
     fn ask(&mut self, id: i64, message: String) -> Result<Value> {
         self.require_admitted()?;
         validate_text(&message, "question", 8192)?;
-        let mut evidence = self.history(id)?;
-        // Previous forks are not execution evidence and would recursively embed
-        // earlier answers. Preserve the original transcript and its event IDs.
-        let original: Vec<_> = self
-            .events(id)?
-            .into_iter()
-            .filter(|event| !event.input.conversation_id.starts_with("fork:"))
-            .collect();
-        if let Some(events) = evidence["events"].as_array_mut() {
-            events.retain(|event| {
-                !event["conversation_id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("fork:")
-            });
-        }
-        let parent = original.last().map(|event| event.input.event_id.clone());
+        // Build the bounded, published-evidence-only answer before writing the
+        // fork; a corrupt provenance link must not leave a half-written turn.
+        let payload = pandaemon::runtime::answers::explain(&self.board, id)?;
         let transcript = self.transcript(id)?;
         let events = transcript.events()?;
+        let parent = events
+            .iter()
+            .rev()
+            .find(|event| event.input.conversation_id == "execution")
+            .map(|event| event.input.event_id.clone());
         let mut number = events.len() + 1;
         let (conversation, question_id, answer_id) = loop {
             let conversation = format!("fork:{number}");
@@ -282,52 +273,6 @@ impl Server {
             payload: json!({"question": message}),
             extra: BTreeMap::new(),
         })?;
-        // The verified revision is downstream of the implementation. A fork
-        // needs both sides of that provenance chain, even after cleanup.
-        let mut citations = Vec::new();
-        for product in self.board.products(id)? {
-            let input = panda_board::Input {
-                product_id: product.id,
-                revision: product.revision,
-            };
-            for link in self.board.consumers(&input, true)? {
-                let downstream = self.board.get_product(link.product_id)?;
-                if downstream.kind == "verification" && downstream.revision == link.revision {
-                    citations.push(serde_json::to_value(downstream)?);
-                }
-            }
-        }
-        evidence["verification"] = json!(citations);
-        let mut sources = Vec::new();
-        for category in ["input_products", "products", "verification"] {
-            for p in evidence[category].as_array().into_iter().flatten() {
-                let Some(payload) = p["payload"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                else {
-                    continue;
-                };
-                if let Some(summary) = payload["summary"].as_str() {
-                    let text: String = summary.chars().take(1400).collect();
-                    sources.push(format!(
-                        "{} (card {}, product {} v{})\n{}",
-                        p["name"].as_str().unwrap_or("Evidence"),
-                        p["card_id"],
-                        p["id"],
-                        p["revision"],
-                        text
-                    ));
-                }
-            }
-        }
-        let (status, body) = if sources.is_empty() {
-            (
-                "pending",
-                "No published evidence yet. The question is saved on this fork.".to_owned(),
-            )
-        } else {
-            ("evidence", sources.join("\n\n"))
-        };
         let answer = transcript.append(EventInput {
             event_id: answer_id,
             timestamp,
@@ -337,7 +282,7 @@ impl Server {
             actor: "system".into(),
             kind: "message".into(),
             operation: None,
-            payload: json!({"status":status, "answer":body, "evidence":evidence}),
+            payload,
             extra: BTreeMap::new(),
         })?;
         Ok(json!({"question": question, "answer": answer}))
