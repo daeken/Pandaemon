@@ -607,7 +607,7 @@ fn reduced_feature_cannot_unlock_implementation_or_verification() {
             json!({"summary":"Decoder test passed, but total is not visible","commit":COMMIT,
         "scope_checks":scope_checks(&keys, Some("goal"))})
         )
-        .contains("cannot publish an integration")
+        .contains("reported unresolved coverage (criteria: goal)")
     );
     assert!(s.claim(execution[2]).is_null());
 }
@@ -682,12 +682,20 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
         &[&revision, &yes, &planned],
         json!({"summary":"changed","commit":COMMIT}),
     );
+    let hosted =
+        json!([{"criterion_id":"plan-1","required_check":"pandaemon_macos_rust_swift_v1"}]);
+    assert!(s.claim(steps[2]).is_null());
     let integration = deliver_simple(
         &mut s,
         steps[1],
         &[&implementation, &yes, &planned, &revision],
-        json!({"summary":"combined","commit":COMMIT,"scope_checks":audited_checks()}),
+        json!({"summary":"combined; hosted execution pending","commit":COMMIT,"scope_checks":audited_checks(),"hosted_ci_dependencies":hosted}),
     );
+    let payload: Value = serde_json::from_str(integration["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["hosted_ci_dependencies"], hosted);
+    assert_eq!(payload["feature_scope_audit"]["version"], 1);
+    assert_eq!(payload["feature_scope_audit"]["commit"], COMMIT);
+    assert_eq!(payload["scope_checks"], audited_checks());
     let verification = deliver_simple(
         &mut s,
         steps[2],

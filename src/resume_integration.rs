@@ -446,7 +446,13 @@ fn original(t: &Target<'_>, request: &mut BoardRequest<'_>) -> Result<Original> 
     })
 }
 
-fn validate_result(t: &Target<'_>, path: &Path, original: &Original, result: &Value) -> Result<()> {
+fn validate_result(
+    t: &Target<'_>,
+    path: &Path,
+    original: &Original,
+    result: &Value,
+    required_ci: &[String],
+) -> Result<()> {
     ensure!(
         result["verdict"] == "delivered"
             && result["commit"] == t.commit
@@ -457,10 +463,7 @@ fn validate_result(t: &Target<'_>, path: &Path, original: &Original, result: &Va
                 .is_some_and(|s| !s.trim().is_empty() && s.len() <= 32768),
         "native audit returned an invalid result"
     );
-    ensure!(
-        scope::validate_integration_coverage(&original.criteria, &result["scope_checks"])?,
-        "native audit does not cover the entire original feature"
-    );
+    scope::validate_integration(&original.criteria, result, required_ci)?;
     scope::verify_git_evidence(path, t.commit, &result["scope_checks"])
 }
 
@@ -472,6 +475,7 @@ fn agent(request: &mut BoardRequest<'_>, payload: Value) -> Result<Value> {
 
 fn resume(
     t: &Target<'_>,
+    required_ci: &[String],
     request: &mut BoardRequest<'_>,
     ready: &mut dyn FnMut() -> Result<()>,
     audit: &mut Audit<'_>,
@@ -484,6 +488,16 @@ fn resume(
         t.base,
         |path, retained_ref| {
             let original = original(t, request)?;
+            let mut seen = std::collections::HashSet::new();
+            ensure!(
+                required_ci.iter().all(|id| scope::safe_criterion_id(id)
+                    && seen.insert(id)
+                    && original
+                        .criteria
+                        .as_array()
+                        .is_some_and(|criteria| criteria.iter().any(|c| c["id"] == id.as_str()))),
+                "--require-hosted-ci must name distinct original criterion IDs"
+            );
             verify_workspace(t, path, retained_ref, &original.implementation)?;
             pending.check()?;
             // Refresh credentials only after proving the pre-reclaim identity.
@@ -563,7 +577,7 @@ fn resume(
                 heartbeat()?;
                 verify_workspace(t, path, retained_ref, &original.implementation)?;
                 pending.check()?;
-                validate_result(t, path, &original, &result)?;
+                validate_result(t, path, &original, &result, required_ci)?;
                 ensure!(
                     feature(t, request)? == original.job["feature"],
                     "original feature changed during integration audit"
@@ -636,6 +650,7 @@ pub fn run(
     feature: i64,
     base: &str,
     commit: &str,
+    required_ci: &[String],
 ) -> Result<Product> {
     ensure!(
         card > 1
@@ -666,6 +681,7 @@ pub fn run(
     };
     resume(
         &t,
+        required_ci,
         &mut |req| crate::local::board(&home, req),
         &mut || {
             crate::auth::refresh(&home).map_err(|_| {
@@ -673,13 +689,20 @@ pub fn run(
             })
         },
         &mut |path, commit, claim, heartbeat| {
-            crate::runner::audit_retained_integration(&home, path, commit, claim, heartbeat)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "native read-only integration audit failed: {}",
-                        crate::runner::execution_diagnostic(&e)
-                    )
-                })
+            crate::runner::audit_retained_integration(
+                &home,
+                path,
+                commit,
+                claim,
+                heartbeat,
+                required_ci,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "native read-only integration audit failed: {}",
+                    crate::runner::execution_diagnostic(&e)
+                )
+            })
         },
     )
 }

@@ -200,6 +200,9 @@ enum Action {
         /// Exact retained integration revision (full SHA).
         #[arg(long)]
         commit: String,
+        /// Require an explicit hosted CI binding for this original criterion ID (repeatable).
+        #[arg(long, value_name = "CRITERION_ID")]
+        require_hosted_ci: Vec<String>,
     },
     /// Run the native worker with Pandaemon credentials.
     Run {
@@ -607,6 +610,7 @@ fn main() -> Result<()> {
             repo,
             base,
             commit,
+            require_hosted_ci,
         } => {
             let delivery = pandaemon::resume_integration::run(
                 &home,
@@ -615,6 +619,7 @@ fn main() -> Result<()> {
                 feature_card,
                 &base,
                 &commit,
+                &require_hosted_ci,
             )?;
             json!({"card":card,"feature_card":feature_card,"commit":commit,
                 "product_id":delivery.id,"product_revision":delivery.revision,"promoted":false})
