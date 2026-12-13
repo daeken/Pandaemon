@@ -35,9 +35,21 @@ Use a stable ID to give the planner a request. Repeating an identical request re
 ./scripts/dev.sh work --once
 ```
 
-This creates a parent and planning card. The planning result creates a specification and review. A request for changes creates a revision card and a fresh review. Approval creates implementation, integration and verification cards linked to that specification. Each reviewer runs in a separate attempt. New features stop at verification by default. Add `--release` to `feature` to include a server release card, then use `work --self-deploy` to authorize supervised deployment. The worker never advances your main branch. Select the next base explicitly if you want another change to build on a verified commit.
+This creates a parent and planning card. The planning result creates a specification and review. A request for changes creates a revision card and a fresh review. Approval creates implementation, integration and verification cards linked to that specification. Each reviewer runs in a separate attempt. New features stop at verification by default. Add `--release` to `feature` to include a server release card, then use `work --self-deploy` to authorize supervised deployment. Use release cards only for server changes. A binary that matches the confirmed digest is rejected as already running. The worker never advances your main branch. Select the next base explicitly if you want another change to build on a verified commit.
 
 `work` starts or reconnects the development host and runs the foreground worker. It uses the local development repository if present, otherwise the current checkout. Omit `--once` to continue polling. If the process stops, the server keeps the board. Wait for outstanding work to finish before stopping a worker. Check `board` and `history` for waiting reasons and delivery evidence even when a one-shot worker exits successfully.
+
+## Connect a model and open the Mac client
+
+Run `./scripts/openai.sh status` to see the login that the default worker will use. Look for `Logged in using ChatGPT`. If needed, run `./scripts/openai.sh login` in an interactive terminal and complete the official device authorization on your phone. Keep the code in that terminal. This changes the ordinary Codex CLI login. It leaves Marten's credentials alone. The worker also needs network access and a writable Codex home.
+
+`./scripts/dev.sh app` starts the development host and opens the installed development client, building from SwiftPM if absent. To package a standalone app for a running development host, run the following from the checkout. Choose a new output path if that destination already exists.
+
+```sh
+./scripts/package-mac.sh --home "$PWD/.pandaemon/host" --output "$PWD/.pandaemon/Pandaemon.app"
+```
+
+The development app points to this checkout's CLI and board using absolute paths. It does not register a login job. Use the installer for a persistent installation.
 
 ## Work the first project
 
@@ -92,6 +104,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 swift test --package-path mac
 ./scripts/tests/installer-test.sh
+./scripts/tests/openai-test.sh
+./scripts/tests/package-mac-test.sh
 ```
 
 The process suite injects failed builds, stale scheduler responses, interrupted trials, unavailable backups, locked writers and crash loops. It also drives a model-free worker through a real Git integration using a synthetic CLI. Installer tests use a temporary home, real plist validation and a simulated launch controller.
