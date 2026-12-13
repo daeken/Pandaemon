@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Model-free guarded worker; the only passing check is a real Cargo test."""
+"""Model-free guarded worker; verification uses real offline Cargo tests and wire reads."""
 import json
 import os
 from pathlib import Path
@@ -12,9 +12,11 @@ if sys.argv[1:] == ["login", "status"]:
     sys.exit(0)
 
 preparing = sys.argv[1:] == ["--prepare-result"]
-if preparing:
+verifying = sys.argv[1:] == ["--verify-result"]
+if preparing or verifying:
     work = json.load(sys.stdin)
-    assert work["job"]["key"] in ("feature-plan", "definition", "approval", "revision")
+    expected = ("verify",) if verifying else ("feature-plan", "definition", "approval", "revision")
+    assert work["job"]["key"] in expected
 else:
     assert sys.argv[1] == "exec"
     work = json.loads(sys.stdin.read().split("\nWork context:\n", 1)[1])
@@ -23,12 +25,13 @@ key = work["job"]["key"]
 fixture = Path(__file__).parent
 config = json.loads((fixture / "worker-config.json").read_text())
 os.environ.update(config["env"])
-if not preparing:
+if not (preparing or verifying):
     output = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
     sandbox = sys.argv[sys.argv.index("--sandbox") + 1]
 result = {"summary": f"Offline self-build fixture: {key}.", "verdict": "delivered"}
 rule = ("Only direct non-Ideas children add to total. Only Done adds to completed, "
         "regardless of verdict; grandchildren and Ideas contribute neither.")
+count_rule = "direct_committed_children"
 
 
 def git(*args):
@@ -41,6 +44,47 @@ def cite(path, excerpt):
     return {"path": path, "line": line, "excerpt": excerpt}
 
 
+def input_product(name):
+    [product] = [p for p in work["inputs"] if p["name"] == name]
+    return product
+
+
+def pin(product):
+    return {"product_id": product["id"], "revision": product["revision"]}
+
+
+def measured_cases(reads):
+    definition = input_product("revised-work")
+    review = input_product("approved-specification")
+    assert json.loads(definition["payload"])["count_rules_v1"] == [count_rule]
+    assert json.loads(review["payload"])["verdict"] == "approved"
+    assert pin(definition) in review["inputs"]
+    rule_pin = {"id": count_rule, "definition": pin(definition), "review": pin(review)}
+    board = reads["board"]
+    cards = board["cards"]
+    assert board["truncated"] == 0 and board["total_cards"] == len(cards) == 4
+    assert len({c["id"] for c in cards}) == 4
+    assert len(reads["parents"]) == 2
+    cases = []
+    # Expectations are fixed by the reviewed rule. Observations independently
+    # come from two production reads per parent with exactly one child each.
+    for fixture_parent, column, value in zip(reads["parents"], ("Ideas", "Done"), (0, 1)):
+        parent, child = fixture_parent["id"], fixture_parent["subject"]
+        [row] = [c for c in cards if c["id"] == parent]
+        [subject] = [c for c in cards if c["parent_id"] == parent]
+        assert row["parent_id"] is None and subject["id"] == child and subject["column"] == column
+        single = fixture_parent["single_card"]
+        assert all(single[k] == row[k] for k in ("id", "title", "revision", "parent_id", "column"))
+        fields = ("completed_children", "total_children")
+        observed = [row[k] for k in fields]
+        assert observed == [single[k] for k in fields] == [value, value], (column, row, single)
+        assert all(type(c) is int for c in observed)
+        cases.append({"rule": rule_pin, "lineage": [parent, child], "column": subject["column"],
+                      "expected": {"completed": bool(value), "committed": bool(value)},
+                      "observed": {"completed": bool(observed[0]), "committed": bool(observed[1])}})
+    return cases
+
+
 criteria = work["feature_criteria"]
 checks = [{"id": c["id"], "status": "covered", "evidence": rule} for c in criteria]
 if key == "feature-plan":
@@ -51,11 +95,12 @@ elif key == "definition" or (key == "approval" and any(p["name"] == "specificati
     if key == "approval":
         result.update(verdict="changes_requested", summary="Exclude Ideas from the total.")
 elif key == "revision":
-    result.update(scope_checks=checks, summary=rule + " Direct Done (1,1); direct Backlog (0,1); "
+    result.update(scope_checks=checks, count_rules_v1=[count_rule],
+                  summary=rule + " Direct Done (1,1); direct Backlog (0,1); "
                    "direct Ideas (0,0); grandchild (0,0); no children (0,0).")
 elif key == "approval":
-    assert any(p["name"] == "revised-work" and rule in json.loads(p["payload"])["summary"]
-               for p in work["inputs"])
+    definition = json.loads(input_product("revised-work")["payload"])
+    assert rule in definition["summary"] and definition["count_rules_v1"] == [count_rule]
     result.update(verdict="approved", scope_checks=checks, summary=rule)
 elif key == "implement":
     assert config["allow_implementation"], "external worker must not implement in recovery mode"
@@ -78,8 +123,8 @@ elif key == "integrate":
     result.update(scope_checks=checks, hosted_ci_dependencies=[],
                   summary="The integrated tree matches the corrected source; cited tests are committed, not yet run.")
 elif key == "verify":
-    assert sandbox == "read-only"
-    [integrated] = [p for p in work["inputs"] if p["name"] == "integrated-revision"]
+    assert verifying, "count evidence must be delivered through the independent verifier ticket"
+    integrated = input_product("integrated-revision")
     sha = json.loads(integrated["payload"])["commit"]
     assert git("rev-parse", "HEAD").decode().strip() == sha
     assert not git("status", "--porcelain", "--untracked-files=all")
@@ -88,17 +133,26 @@ elif key == "verify":
         ["cargo", "test", "--offline", "--locked", "--test", "completed_children"],
         ["cargo", "test", "--offline", "--locked", "-p", "panda-board", "--test", "completed_children"],
     ]
+    capture = fixture / "historical-count-reads.json"
     with (fixture / "verification.log").open("w") as log:
-        for check in checks:
+        for index, check in enumerate(checks):
             print("$ " + " ".join(check), file=log, flush=True)
-            subprocess.run(check, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=540)
+            env = os.environ.copy()
+            env["CARGO_TARGET_DIR"] = str(fixture / "verification-target")
+            if index == 0:
+                env["PANDA_REHEARSAL_COUNT_READS"] = str(capture)
+            subprocess.run(check, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=540, env=env)
+        reads = json.loads(capture.read_text())
+        print(json.dumps(reads, sort_keys=True), file=log, flush=True)
+        cases = measured_cases(reads)
     assert git("rev-parse", "HEAD").decode().strip() == sha
     assert not git("status", "--porcelain", "--untracked-files=all")
-    result.update(verdict="passed", summary=f"{sha}: both locked offline completed_children "
-                  "suites passed (wire board and panda-board DB). No Mac or hosted checks.")
+    result.update(verdict="passed", commit=sha, count_cases_v1=cases,
+                  summary=f"{sha}: both offline count suites passed; isolated Board and single-card "
+                  "reads measured Ideas 0/0 and Done 1/1. No Mac or hosted checks.")
 else:
     raise AssertionError(f"Unexpected guarded job: {key}")
-if preparing:
+if preparing or verifying:
     print(json.dumps(result))
 else:
     output.write_text(json.dumps(result))

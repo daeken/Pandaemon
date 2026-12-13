@@ -273,9 +273,8 @@ def rejected(*args, message, env=None):
     return message
 
 
-def recover_implementation(sup, initial, base, feature_id, writer_binary):
-    # Exercise the same deliberately adverse review/approval graph as ordinary
-    # mode without letting an external runner claim and complete implementation.
+def prepare_reviewed_graph(feature_id):
+    # Use real tickets so the approved definition retains its typed rule marker.
     for key in ("feature-plan", "definition", "approval", "revision", "approval"):
         [card] = [c for c in cli("board")["cards"] if c["key"] == key and c["parent_id"] == feature_id
                   and c["column"] == "Backlog" and c["reasons"] == []]
@@ -287,6 +286,8 @@ def recover_implementation(sup, initial, base, feature_id, writer_binary):
         cli("deliver", "--ticket", ticket, "--file", result)
         ticket.unlink()
 
+
+def recover_implementation(sup, initial, base, feature_id, writer_binary):
     card = keyed(cli("board"), "implement")
     card_id = card["id"]
     ticket = ROOT / "implementation-ticket"
@@ -403,6 +404,44 @@ def git_bytes(*args, cwd=REPO):
     return subprocess.check_output(["git", *args], cwd=cwd, timeout=30)
 
 
+def verify_integration(card, integration):
+    sha = payload(integration)["commit"]
+    assert len(sha) == 40 and git("rev-parse", "--verify", f"{sha}^{{commit}}") == sha
+    # Separate from the integration worktree, with build output and data also
+    # outside both worktrees and away from the supervised rehearsal home.
+    checkout = ROOT / "verified-checkout"
+    git("worktree", "add", "-q", "--detach", checkout, sha)
+    ticket = ROOT / "verification-ticket"
+    assignment = cli("next", "--card", card["id"], "--ticket", ticket, "--worker", "offline-count-verifier")
+    assert assignment["card"]["id"] == card["id"] and integration in assignment["inputs"]
+    evidence = run(ROOT / "self_build_worker.py", "--verify-result", cwd=checkout,
+                   input=json.dumps(assignment), timeout=570)
+    assert git("rev-parse", "HEAD", cwd=checkout) == sha
+    assert not git("status", "--porcelain", "--untracked-files=all", cwd=checkout)
+    result = ROOT / "verification-result.json"
+    result.write_text(evidence)
+    cli("deliver", "--ticket", ticket, "--file", result)
+    ticket.unlink()
+
+
+def historical_cases(reads, definition, review):
+    rule = {"id": "direct_committed_children", "definition": pin(definition), "review": pin(review)}
+    assert payload(definition)["count_rules_v1"] == [rule["id"]]
+    assert pin(definition) in review["inputs"]
+    cases = []
+    for fixture, column, contribution in zip(reads["parents"], ("Ideas", "Done"), (0, 1)):
+        parent, subject = fixture["id"], fixture["subject"]
+        board = reads["board"]
+        assert row(board, subject)["column"] == column and row(board, subject)["parent_id"] == parent
+        completed, committed = counts(row(board, parent))
+        assert [completed, committed] == counts(fixture["single_card"]) == [contribution] * 2
+        cases.append({"rule": rule, "lineage": [parent, subject], "column": column,
+                      "expected": {"completed": bool(contribution), "committed": bool(contribution)},
+                      "observed": {"completed": bool(completed), "committed": bool(committed)}})
+    assert len(cases) == len(reads["parents"]) == 2
+    return cases
+
+
 def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
     wait("supervisor startup", lambda s: s["supervisor_running"], sup)
     prior = install(prior_binary, "prior", base)
@@ -414,18 +453,34 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
                   "--actor", "Fixture", "--release")
     for i in range(7):
         add(1, f"Root Idea {i + 1}", "ideas")
+    prepare_reviewed_graph(feature["feature"])
     recovery = None
     if writer_binary:
         initial, recovery = recover_implementation(sup, initial, base, feature["feature"], writer_binary)
     active_generation = initial["generation"]
-    progress("Running guarded work graph and verifying the exact integrated count fix")
+    # Hold verification out of the ordinary runner, whose model result parser
+    # does not pass through the v1 evidence fields. Keep real runner integration.
+    verifier = keyed(cli("board"), "verify")
+    assert verifier["pause"] == "Inherit"
+    paused = cli("update", verifier["id"], "--revision", verifier["revision"],
+                 "--pause", "paused", "--actor", "Fixture")
+    progress("Running guarded work graph through integration")
     try:
         with (ROOT / "worker.log").open("w") as log:
             cli("run", "--repo", REPO, "--base", base, "--codex", ROOT / "self_build_worker.py",
                 "--once", timeout=700, log=log)
+        integrated_graph = cli("board")
+        integration = product(integrated_graph, "integrate", "integrated-revision")
+        current = row(integrated_graph, verifier["id"])
+        assert current["pause"] == "Paused" and current["revision"] == paused["revision"]
+        assert not history(verifier["id"])["attempts"]
+        verifier = cli("update", paused["id"], "--revision", paused["revision"],
+                       "--pause", "inherit", "--actor", "Fixture")
+        assert verifier["column"] == "Backlog" and verifier["reasons"] == []
+        progress(f"Measuring historical counts in verification checkout {payload(integration)['commit']}")
+        verify_integration(verifier, integration)
         graph = cli("board")
         release = keyed(graph, "release")
-        integration = product(graph, "integrate", "integrated-revision")
         verification = product(graph, "verify", "verification-result")
     except Exception:
         for log in (ROOT / "worker.log", ROOT / "verification.log"):
@@ -452,6 +507,9 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
     assert sha not in (base, bad_sha, ARCHIVED_SHA)
     assert pin(integration) in verification["inputs"] and pin(review) in verification["inputs"]
     assert payload(verification)["commit"] == sha and payload(verification)["verdict"] == "passed"
+    count_reads = json.loads((ROOT / "historical-count-reads.json").read_text())
+    attested_cases = historical_cases(count_reads, definition, review)
+    assert payload(verification)["count_cases_v1"] == attested_cases
     assert git("diff", "--name-only", base, sha).splitlines() == sorted(COUNT_PATCHES)
     if recovery:
         recovered_implementation, = recovery["history_after_resume"]["products"]
@@ -460,13 +518,11 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
         assert {p["product_id"] for p in integration["inputs"]} == {
             p["id"] for p in (plan, definition, review, recovered_implementation)}
         integrated_path = HOME / "workspaces" / f"card-{integration['card_id']}" / "worktree"
-        verified_path = HOME / "workspaces" / "revisions" / sha / f"card-{verification['card_id']}" / "worktree"
         assert git("rev-list", "--parents", "-n1", sha, cwd=integrated_path) == f"{sha} {base}"
         assert sha != payload(recovered_implementation)["commit"]
         assert not git("diff", "--exit-code", payload(recovered_implementation)["commit"], sha)
-        for checkout in (integrated_path, verified_path):
-            assert git("rev-parse", "HEAD", cwd=checkout) == sha
-            assert not git("status", "--porcelain", "--untracked-files=all", cwd=checkout)
+        assert git("rev-parse", "HEAD", cwd=integrated_path) == sha
+        assert not git("status", "--porcelain", "--untracked-files=all", cwd=integrated_path)
         recovery["readmitted_generation"] = active_generation
 
 
@@ -536,17 +592,31 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
     assert counts(cli("show")) == [0, 1]
     assert counts(history(feature_id)["card"]) == [9, 9]
     implementation = product(after, "implement", "implementation")
-    closed_answer = cli("ask", implementation["card_id"], "--message", f"What rule applied to card #{challenge_id}?")
+    closed_answer = cli("ask", implementation["card_id"], "--message",
+                        "What count cases were measured in the cited verification fixture?")
     answer = closed_answer["answer"]["payload"]
     [reviewed] = answer["trace"]["reviewed_definitions"]
     [checked] = answer["trace"]["verifications"]
+    assert answer["trace"]["version"] == 1
+    assert checked["historical_count_evidence"] == {
+        "version": 1, "provenance": "verifier_attested", "cases": attested_cases,
+    }
+    assert "count_cases_v1" not in json.dumps(answer)
     for citation, expected in ((reviewed["definition"], definition), (reviewed["review"], review),
                                (answer["trace"]["implementation"], implementation),
                                (checked["integration"], integration), (checked["verification"], verification)):
         assert {k: citation[k] for k in pin(expected)} == pin(expected)
         assert citation["card_id"] == expected["card_id"] and citation["inputs"] == expected["inputs"]
-        assert citation["result"] == payload(expected)
+        recorded = payload(expected)
+        if expected == verification:
+            del recorded["count_cases_v1"]
+        assert citation["result"] == recorded
     assert sha in answer["answer"] and "cannot establish why a particular descendant counted" in answer["answer"]
+    for case in attested_cases:
+        parent, subject = case["lineage"]
+        assert f"{parent} → {subject}" in answer["answer"]
+    assert "excluded because it was in Ideas" in answer["answer"]
+    assert "included in both counts because it was a direct Done child" in answer["answer"]
 
     # Concrete cases from the same real board, not just the release's completion.
     cases = [
@@ -580,7 +650,7 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
         # Transfer the actual CLI response shapes, not rows synthesized for Swift.
         write_mac_inputs(before, after_rollback, after, rollback_history, promoted_history,
                          closed_answer, feature_id, [definition, review, implementation, integration, verification],
-                         failure, success)
+                         failure, success, attested_cases)
     return {
         "archive_revision": ARCHIVED_SHA, "rustc": run("rustc", "--version").strip(),
         **({"implementation_recovery": recovery} if recovery else {}),
@@ -591,19 +661,20 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
         "products": {"plan": plan, "revision": definition, "review": review, "challenge": challenge,
                      "integration": integration, "verification": verification, "release": delivered},
         "count_cases": matrix, "fallback_readback": row(fallback_board, leaf), "closed_card_answer": answer,
+        "historical_count_reads": {"commit": sha, **count_reads},
         "verification_log": (ROOT / "verification.log").read_text(),
     }
 
 
 def write_mac_inputs(before, rollback, after, rollback_history, promoted_history,
-                     answer, feature_id, citations, failure, success):
+                     answer, feature_id, citations, failure, success, attested_cases):
     inputs = ROOT / "mac-inputs"
     inputs.mkdir()
     for name, value in {
         "before": before, "rollback": rollback, "after": after,
         "rollback-history": rollback_history, "promoted-history": promoted_history, "answer": answer,
         "expected": {"feature": feature_id, "citations": [pin(p) | {"card_id": p["card_id"]} for p in citations],
-                     "failure": failure, "success": success},
+                     "failure": failure, "success": success, "historical_cases": attested_cases},
     }.items():
         (inputs / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
 

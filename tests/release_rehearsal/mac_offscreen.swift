@@ -19,6 +19,25 @@ struct SelfBuildRehearsal {
         let citations: [Citation]
         let failure: Receipt
         let success: Receipt
+        let historical_cases: [HistoricalCase]
+
+        struct HistoricalCase: Decodable {
+            struct Contribution: Decodable {
+                let completed: Bool
+                let committed: Bool
+                var text: String { "\(completed ? 1 : 0) completed, \(committed ? 1 : 0) committed" }
+            }
+            let lineage: [Int]
+            let column: String
+            let expected: Contribution
+            let observed: Contribution
+
+            var labels: [String] {
+                let path = lineage.map { "#\($0)" }.joined(separator: " → ")
+                return ["Fixture path (parent to subject): \(path)", "Fixture subject column: \(column)",
+                        "Expected contribution: \(expected.text)", "Observed contribution: \(observed.text)"]
+            }
+        }
     }
 
     static func main() async {
@@ -60,13 +79,21 @@ struct SelfBuildRehearsal {
             try await expect(window, ["\(feature) children complete"])
         }
 
-        let answer = host(AnswerView(raw: try raw("answer")).padding(16))
+        let answer = host(AnswerView(raw: try raw("answer")).padding(16), height: 1400)
         defer { answer.close() }
         // Expected addresses come from the independently checked published products,
         // not the view's citation parser or the answer payload being displayed.
         let addresses = expected.citations.map { "Card #\($0.card_id) · product \($0.product_id) · revision \($0.revision)" }
         guard addresses.count == 5, Set(addresses).count == 5 else { throw ProofFailure("Expected five distinct citations") }
-        try await expect(answer, addresses, containing: ["cannot establish why a particular descendant counted"])
+        // These labels come from independently captured fixture replies, not
+        // the trace or the production presentation model under test.
+        guard expected.historical_cases.map(\.column) == ["Ideas", "Done"] else {
+            throw ProofFailure("Expected the isolated Ideas and Done cases")
+        }
+        try await expect(answer, addresses + expected.historical_cases.flatMap(\.labels),
+                         containing: ["cannot establish why a particular descendant counted",
+                                      "excluded because it was in Ideas",
+                                      "included in both counts because it was a direct Done child"])
 
         for phase in ["rollback-history", "promoted-history"] {
             let history = host(HistoryView(raw: try raw(phase), home: home).padding(16), height: 1800)

@@ -13,6 +13,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "release_rehearsal/historical_counts.rs"]
+mod historical_counts;
+
 struct Server {
     child: Child,
     input: ChildStdin,

@@ -57,7 +57,8 @@ archive_git=("${clean[@]}" /usr/bin/sandbox-exec -D "RUN=$root" -p "$common"
     /usr/bin/git --no-replace-objects -c core.attributesFile=/dev/null -C "$source_root")
 revision=$("${archive_git[@]}" rev-parse --verify --end-of-options "${3:-HEAD}^{commit}")
 source_paths=(Cargo.toml Cargo.lock .gitignore src crates skills
-    .github/workflows/verify-integration.yml tests/completed_children.rs)
+    .github/workflows/verify-integration.yml tests/completed_children.rs
+    tests/release_rehearsal/historical_counts.rs)
 if (( with_recovery )); then
     # The native writer is built as a lib test; this is a cfg(test) module input.
     source_paths+=(tests/fixtures/transition_fault_hook.rs)
