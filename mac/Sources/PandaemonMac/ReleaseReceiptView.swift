@@ -7,10 +7,9 @@ struct ReleaseReceiptView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("Deployment: \(receipt.deployment) · \(receipt.outcome ?? "Outcome unavailable")")
-                .font(.caption.bold())
+            BoardDisplayText("Deployment: \(receipt.deployment) · \(receipt.outcome ?? "Outcome unavailable")", style: .caption1)
             if let reason = receipt.reason {
-                Text("Reason: \(reason)").font(.caption).textSelection(.enabled)
+                BoardDisplayText("Reason: \(reason)", style: .caption1, selectable: true)
             }
             if let digest = receipt.digest {
                 Text("Digest: \(digest)").font(.caption).textSelection(.enabled)
@@ -27,7 +26,7 @@ struct ReleaseReceiptView: View {
     }
 }
 
-private struct ReleaseLogPreview: View {
+struct ReleaseLogPreview: View {
     let deployment: String
     let reference: ReleaseLogReference
     let home: String
@@ -52,8 +51,7 @@ private struct ReleaseLogPreview: View {
                     Text("The local log is empty.").foregroundColor(.secondary)
                 } else {
                     ScrollView {
-                        Text(verbatim: log.text).font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
+                        BoardDisplayText(log.text, selectable: true, monospaced: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }

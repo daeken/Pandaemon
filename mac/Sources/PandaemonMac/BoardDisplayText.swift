@@ -14,12 +14,15 @@ struct BoardDisplayText: NSViewRepresentable {
     let style: NSFont.TextStyle
     let color: NSColor
     let selectable: Bool
+    let monospaced: Bool
 
-    init(_ text: String, style: NSFont.TextStyle = .body, color: NSColor = .labelColor, selectable: Bool = false) {
+    init(_ text: String, style: NSFont.TextStyle = .body, color: NSColor = .labelColor,
+         selectable: Bool = false, monospaced: Bool = false) {
         self.text = text
         self.style = style
         self.color = color
         self.selectable = selectable
+        self.monospaced = monospaced
     }
 
     func makeNSView(context: Context) -> Field {
@@ -34,7 +37,8 @@ struct BoardDisplayText: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         field.stringValue = text
-        field.font = .preferredFont(forTextStyle: style, options: [:])
+        let font = NSFont.preferredFont(forTextStyle: style, options: [:])
+        field.font = monospaced ? .monospacedSystemFont(ofSize: font.pointSize, weight: .regular) : font
         field.textColor = color
         field.isSelectable = selectable
     }

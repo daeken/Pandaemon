@@ -81,7 +81,7 @@ struct MainView: View {
                 Spacer()
                 if let card = store.tree.card(store.currentID) {
                     Button("Board details") { store.select(card.id) }.buttonStyle(.link)
-                    Text(card.childProgressText).foregroundColor(.secondary)
+                    BoardDisplayText(card.childProgressText, style: .subheadline, color: .secondaryLabelColor)
                     if card.blockedDescendants > 0 { Label("\(card.blockedDescendants) blocked", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
                 }
             }.font(.subheadline)
