@@ -1,0 +1,28 @@
+# Offline real self-build rehearsal (gap 1)
+
+This is separate from the [launcher regression](README.md). Run on macOS with Xcode command-line tools (`git`, `python3`), an installed Rust toolchain (not rustup shims), and a warm Cargo registry:
+
+```sh
+bash scripts/tests/offline-self-build-rehearsal.sh \
+  "$HOME/.rustup/toolchains/stable-$(uname -m)-apple-darwin/bin" \
+  "$HOME/.cargo/registry" > /private/tmp/panda-self-build-evidence.json
+```
+
+Optional third argument: a **trusted** local Git revision to archive (default `HEAD`). The runner exports only the tracked Rust build inputs, bundled skills/workflow, and focused board tests. Git metadata, untracked files, `.pandaemon`, settings, the app, and Cargo configuration/credentials are not copied. It starts fresh Git history with no remote and passes a different explicit `--home` to every Pandaemon process. The macOS sandbox denies network and writes outside the temporary root (except `/dev/null`); the build/run phase cannot read the original checkout or the operator's home apart from the toolchain. All builds use locked, offline Cargo and fail on a cache miss. Run only through the wrapper; the Python driver does not install a sandbox by itself. No installer, service registration, real settings, or provider is used. The wrapper removes the temporary root on exit, so save stdout if you want the receipts and exact board rows. Progress and failure diagnostics go to stderr.
+
+## What it exercises
+
+1. In the archive, introduce an intentional pre-fix count bug: direct Ideas are included in the denominator. Build and supervise the real old-count `panda-server` with the real CLI and supervisor. Create a guarded `panda feature --release` and use a model-free worker to publish a plan, a specification, a review finding an omitted case, a revision, and a final approval for the corrected board and single-card reads. The integration audit cites the exact source and test lines. The worker verifies the exact integrated SHA with the focused real wire/DB suites before returning `passed`.
+2. Build a second real `panda-server` from a separate pinned commit off the pre-fix source. Its health tick advances normally in isolated rehearsal and freezes only after live admission. `panda deploy --card` stages the fault explicitly; it is **not** passed off as a verified build or selected by `ship`. Require an observed live trial, rejection for three stale probes, and automatic recovery of the exact prior release in a new generation. The board must read back unchanged, and the failure must be imported once with an exact receipt and a resolvable log.
+3. `panda ship --card --wait` builds the actual corrected Rust server from the pinned verified revision. Require the real artifact digest, the deployment ID bound to the exact plan/integration/verification revisions, confirmation pinned to the same inputs, idempotent re-ship, retained prior fallback, preserved failure receipt/log, and both exact events on the same release card. Read the actual board and single-card responses. Ask the closed implementation card and check that its answer cites the exact reviewed and verified products, not a successor.
+4. Acknowledge an edit through the corrected server. Open a SQLite backup of that same post-promotion board with the retained old executable and require it to read the new edit and closed release card. This is a compatibility read-back on a copy, not a second rollback or a replacement of the confirmed server.
+
+| Live board row | Before / after automatic rollback | After corrected build |
+|---|---:|---:|
+| Root: one open direct child, seven direct Ideas, completed grandchildren | 0/8 | 0/1 |
+| Guarded feature: completed direct cards (including adverse review), one direct Idea, a nested backlog child, and the release | 8/10 | 9/9 |
+| Adverse review (Done with `changes_requested`): one open direct child | 0/1 | 0/1 |
+| Idea leaf | 0/0 | 0/0 |
+| Nested Backlog leaf | 0/0 | 0/0 |
+
+The root row has the same ID, revision, and non-count fields: its `0/8 → 0/1` change cannot be explained by the release card closing. The feature row's numerator does change when the release closes; its denominator change is the count fix. `panda board`, `show`, and `history` exercise real CLI read-back; there is no native UI or historical case-specific explanation claim. The recovery half deliberately uses low-level deployment for fault injection; a failed *guarded* `ship` would instead need its own reviewed and verified fault commit before a successor repair could be selected. Mac rendering/log opening, hosted verification, unattended development with a real model, and a release on the live host are outside this run. The count regression and injected fault exist only in temporary Git commits, not production code. Output IDs, timestamps, synthetic commits, and digests need not be identical between runs.
