@@ -4,6 +4,7 @@ use super::{capture, check_entry, require_dir};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -65,14 +66,26 @@ pub(crate) fn publish(data: &Path, backups: &Path, id: &str) -> Result<()> {
     sync_dir(backups)
 }
 
+// Unlike captured state, the empty coordination file is deliberately linked
+// across restores: creating a fresh inode would bypass the held writer lock.
+fn verify_lock(dir: &Path, owner: &File) -> Result<()> {
+    let named = fs::symlink_metadata(dir.join("writer.lock"))?;
+    let held = owner.metadata()?;
+    ensure!(
+        named.is_file() && (named.dev(), named.ino()) == (held.dev(), held.ino()),
+        "ownership uncertain: restore directories do not share the held writer lock"
+    );
+    Ok(())
+}
+
 /// Called only with exclusive supervisor ownership and a still-durable
 /// StartingTrial intent. The backup never moves. Keep the failed data under
 /// `.restore-<id>/damaged` and let a restarted supervisor finish either rename
 /// before it can clear the StartingTrial intent or create/launch `data`.
-pub(crate) fn restore<Owner>(
+pub(crate) fn restore(
     home: &Path,
     id: &str,
-    confirm_quiescent: impl FnOnce(&Path) -> Result<Owner>,
+    confirm_quiescent: impl FnOnce(&Path) -> Result<File>,
 ) -> Result<()> {
     validate_id(id)?;
     let backups = home.join("backups");
@@ -112,19 +125,28 @@ pub(crate) fn restore<Owner>(
         );
         &data
     };
+    let lock = old_state.join("writer.lock");
     ensure!(
-        check_entry(&old_state.join("writer.lock"), false)?.is_some(),
-        "ownership uncertain: original writer lock is missing"
+        fs::symlink_metadata(&lock)
+            .context("ownership uncertain: cannot inspect original writer lock")?
+            .is_file(),
+        "ownership uncertain: original writer lock is not a regular file"
     );
-    let _owner = confirm_quiescent(old_state)?;
+    let owner = confirm_quiescent(old_state)?;
+    verify_lock(old_state, &owner)?;
     if has_stage || has_damaged {
         let restored = if has_stage { &stage } else { &data };
+        verify_lock(restored, &owner)?;
         ensure!(covered(restored)?, "unexpected staged recovery contents");
     }
     if !has_damaged {
         if !has_stage {
             let tmp = tempfile::tempdir_in(&work)?;
             capture(&backup, tmp.path()).context("stage the published backup")?;
+            fs::hard_link(&lock, tmp.path().join("writer.lock"))
+                .context("preserve writer exclusion in staged state")?;
+            verify_lock(tmp.path(), &owner)?;
+            sync_dir(tmp.path())?;
             fs::rename(tmp.path(), &stage)?;
         }
         sync_dir(&work)?;
