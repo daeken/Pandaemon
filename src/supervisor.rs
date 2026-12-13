@@ -99,6 +99,7 @@ fn reconcile(home: &Path, initial: &Journal, restored: Option<Result<()>>) -> Re
         j.pid = None;
         if refuse {
             j.phase = Phase::Recovery;
+            j.restore_blocked = true;
             j.last_error = Some(reason);
         } else if j.phase != Phase::Recovery {
             j.phase = Phase::Idle;
@@ -153,6 +154,18 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
         if let Some(receipt) = state.pending()
             && receipt.outcome == Outcome::Queued
         {
+            if state.restore_blocked {
+                let reason =
+                    "deployment refused: pre-admission state requires operator reconciliation";
+                diagnose(&supervisor.home, &receipt.log, reason);
+                change(&supervisor.home, |j| {
+                    let original = j.last_error.clone();
+                    j.reject(reason.into(), false);
+                    j.last_error = original;
+                    Ok(())
+                })?;
+                continue;
+            }
             supervisor.deploy(&state, receipt)?;
             continue;
         }
@@ -485,6 +498,9 @@ impl Supervisor {
         change(&self.home, |j| {
             j.reject(reason, quarantine);
             j.phase = if !resume {
+                if j.phase == Phase::StartingTrial {
+                    j.restore_blocked = true;
+                }
                 Phase::Recovery
             } else if self.live.is_some() {
                 Phase::Running

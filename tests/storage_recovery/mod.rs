@@ -101,6 +101,18 @@ fn failed_live_migration_restores_original_state_or_refuses_if_backup_is_incompl
             h.stop();
             h.start(350);
             assert_eq!(h.status()["phase"], "recovery");
+            let generation = h.status()["generation"].clone();
+            let replacement = h.proxy("normal");
+            h.deploy(&replacement, "unreconciled");
+            let refused = h.outcome("unreconciled", "failed");
+            assert_eq!(refused["phase"], "recovery");
+            assert_eq!(refused["generation"], generation);
+            assert!(
+                refused["deployments"]["unreconciled"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("operator reconciliation")
+            );
             assert!(has_partial_migration(&data));
         }
     }
