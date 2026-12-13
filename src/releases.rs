@@ -141,7 +141,7 @@ pub(crate) fn change<T>(home: &Path, edit: impl FnOnce(&mut Journal) -> Result<T
 }
 
 pub fn supervisor_running(home: &Path) -> Result<bool> {
-    match lock_file(&home.join("supervisor.lock"))?.try_lock() {
+    match lock_file(&home.join("supervisor.lock"))?.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(e) => Err(e.into()),

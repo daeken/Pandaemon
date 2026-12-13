@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail, ensure};
 use panda_worker::Workspace;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -180,7 +179,12 @@ fn parse_result(raw: &str, kind: &str, session: &str) -> Result<Value> {
         _ => verdict == "delivered",
     };
     ensure!(valid, "invalid verdict for job");
-    Ok(json!({"summary":summary.replace(session, "[redacted]"),"verdict":verdict}))
+    let summary = summary.replace(session, "[redacted]");
+    ensure!(
+        summary.len() <= SUMMARY_LIMIT,
+        "redacted summary exceeds limit"
+    );
+    Ok(json!({"summary":summary,"verdict":verdict}))
 }
 
 fn git_head(path: &Path) -> Result<String> {
@@ -193,6 +197,24 @@ fn git_head(path: &Path) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+fn ensure_clean(path: &Path) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success() && output.stdout.is_empty(),
+        "verification workspace is not clean"
+    );
+    Ok(())
+}
+
 fn perform(
     home: &Path,
     repo: &Path,
@@ -201,6 +223,11 @@ fn perform(
     invoke: &mut Invoke<'_>,
     send: &mut SendRequest<'_>,
 ) -> Result<Value> {
+    let mut heartbeat = || {
+        send(json!({"op":"heartbeat", "session":job.session}))?;
+        Ok(())
+    };
+    heartbeat()?;
     let selected_base = if job.kind == "verification" {
         job.commits[0].as_str()
     } else {
@@ -210,6 +237,7 @@ fn perform(
     let mut checked = None;
     if job.kind == "integration" {
         for commit in &job.commits {
+            heartbeat()?;
             workspace.cherry_pick(commit)?;
         }
         checked = Some(git_head(workspace.path())?);
@@ -219,13 +247,10 @@ fn perform(
             actual == job.commits[0],
             "verification checkout differs from integration revision"
         );
+        ensure_clean(workspace.path())?;
         checked = Some(actual);
     }
     let prompt = prompt(job, checked.as_deref())?;
-    let mut heartbeat = || {
-        send(json!({"op":"heartbeat", "session":job.session}))?;
-        Ok(())
-    };
     heartbeat()?;
     let answer = invoke(
         workspace.path(),
@@ -234,9 +259,17 @@ fn perform(
         &mut heartbeat,
     )?;
     heartbeat()?;
+    if job.kind == "verification" {
+        ensure!(
+            git_head(workspace.path())? == job.commits[0],
+            "verification changed the checked revision"
+        );
+        ensure_clean(workspace.path())?;
+    }
     let mut result = parse_result(&answer, &job.kind, &job.session)?;
     if job.kind == "implementation" {
         result["commit"] = Value::String(workspace.commit("Pandaemon implementation")?);
+        heartbeat()?;
     } else if let Some(commit) = checked {
         result["commit"] = Value::String(commit);
     }
@@ -267,6 +300,7 @@ fn process_claim(
         }
     };
     if marker(home, job.card).exists() {
+        eprintln!("worker waiting for reconciliation");
         let _ = send(
             json!({"op":"release","session":session,"blocked":true,"reason":"prior worker execution requires reconciliation"}),
         );
@@ -293,6 +327,7 @@ fn process_claim(
             }
         }
         Err(_) => {
+            eprintln!("worker execution requires reconciliation");
             let _ = send(
                 json!({"op":"release","session":session,"blocked":true,"reason":"worker execution requires reconciliation"}),
             );
@@ -303,7 +338,14 @@ fn process_claim(
 
 /// Continuously claim eligible jobs and run each concurrently. `once` drains
 /// the currently reachable graph and returns when no claim or worker remains.
-pub fn run(home: &Path, repo: &Path, base: &str, codex: &Path, once: bool) -> Result<()> {
+pub fn run(
+    home: &Path,
+    repo: &Path,
+    base: &str,
+    codex: &Path,
+    once: bool,
+    marten: Option<&Path>,
+) -> Result<()> {
     ensure!(
         home.is_dir() && repo.is_dir(),
         "home and repository must exist"
@@ -321,16 +363,36 @@ pub fn run(home: &Path, repo: &Path, base: &str, codex: &Path, once: bool) -> Re
         ) {
             Ok(claim) if !claim.is_null() => {
                 waiting_announced = false;
+                let release_home = home.to_path_buf();
+                let release_session = claim
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let home = home.to_path_buf();
                 let repo = repo.to_path_buf();
                 let base = base.to_owned();
                 let codex = codex.to_path_buf();
+                let direct = marten
+                    .filter(|_| {
+                        matches!(
+                            claim["job"]["kind"].as_str(),
+                            Some("planning" | "specification" | "revision" | "review")
+                        )
+                    })
+                    .map(Path::to_owned);
                 let done = finished_tx.clone();
                 let spawn = thread::Builder::new().name("panda-job".into()).spawn(move || {
                     let session = claim.get("session").and_then(Value::as_str).map(str::to_owned);
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut send = |payload| local::board(&home, Request::Agent(payload));
-                        let mut invoke = |path: &Path, prompt: &str, writable, heartbeat: &mut dyn FnMut() -> Result<()>| crate::provider::invoke(&codex, path, prompt, writable, heartbeat);
+                        let mut invoke = |path: &Path, prompt: &str, writable, heartbeat: &mut dyn FnMut() -> Result<()>| {
+                            if let Some(secrets) = &direct {
+                                heartbeat()?;
+                                let reply = crate::marten::request(secrets, "openai", &json!({"prompt":prompt}))?;
+                                return Ok(reply["text"].as_str().context("missing response text")?.to_string());
+                            }
+                            crate::provider::invoke(&codex, path, prompt, writable, heartbeat)
+                        };
                         process_claim(&home, &repo, &base, claim, &mut invoke, &mut send)
                     }));
                     if !matches!(work, Ok(Ok(()))) {
@@ -342,6 +404,14 @@ pub fn run(home: &Path, repo: &Path, base: &str, codex: &Path, once: bool) -> Re
                 match spawn {
                     Ok(_) => active += 1,
                     Err(_) => {
+                        if let Some(session) = release_session {
+                            let _ = local::board(
+                                &release_home,
+                                Request::Agent(
+                                    json!({"op":"release", "session":session, "reason":"worker could not start"}),
+                                ),
+                            );
+                        }
                         eprintln!("worker could not start; waiting before retry");
                         thread::sleep(Duration::from_secs(5));
                     }
@@ -364,6 +434,9 @@ pub fn run(home: &Path, repo: &Path, base: &str, codex: &Path, once: bool) -> Re
                 }
             }
             Err(_) => {
+                if once && active == 0 {
+                    bail!("local server is unavailable");
+                }
                 if !waiting_announced {
                     eprintln!("worker waiting for the local server");
                     waiting_announced = true;
@@ -571,6 +644,67 @@ mod tests {
             &mut send,
         )?;
         assert_eq!(invocations, 0);
+        assert_eq!(requests.last().unwrap()["blocked"], true);
+        Ok(())
+    }
+    #[test]
+    fn uncertain_delivery_remains_quarantined() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let mut ops = Vec::new();
+        let mut send = |value: Value| -> Result<Value> {
+            let op = value["op"].as_str().unwrap().to_owned();
+            ops.push(op.clone());
+            if op == "deliver" {
+                bail!("reply lost");
+            }
+            Ok(json!({}))
+        };
+        let mut invoke = |_path: &Path,
+                          _text: &str,
+                          _writable: bool,
+                          _heartbeat: &mut dyn FnMut() -> Result<()>| {
+            Ok(r#"{"summary":"planned","verdict":"delivered"}"#.to_owned())
+        };
+        process_claim(
+            &home,
+            &repo,
+            &base,
+            claim(31, "planning", json!([])),
+            &mut invoke,
+            &mut send,
+        )?;
+        assert!(marker(&home, 31).exists());
+        assert!(ops.contains(&"deliver".to_owned()));
+        assert!(ops.contains(&"release".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn verification_blocks_if_checkout_changes() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let inputs =
+            json!([{"name":"integrated-revision","payload":json!({"commit":base}).to_string()}]);
+        let mut requests = Vec::new();
+        let mut send = |value: Value| {
+            requests.push(value);
+            Ok(json!({}))
+        };
+        let mut invoke = |path: &Path,
+                          _text: &str,
+                          _writable: bool,
+                          _heartbeat: &mut dyn FnMut() -> Result<()>| {
+            fs::write(path.join("unexpected"), "mutated")?;
+            Ok(r#"{"summary":"passed","verdict":"passed"}"#.to_owned())
+        };
+        process_claim(
+            &home,
+            &repo,
+            &base,
+            claim(32, "verification", inputs),
+            &mut invoke,
+            &mut send,
+        )?;
+        assert!(!requests.iter().any(|r| r["op"] == "deliver"));
         assert_eq!(requests.last().unwrap()["blocked"], true);
         Ok(())
     }

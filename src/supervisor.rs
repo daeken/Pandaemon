@@ -81,7 +81,16 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
         "durations must be positive"
     );
     let owner = lock_file(&home.join("supervisor.lock"))?;
-    owner.try_lock().context("supervisor already running")?;
+    // Status readers briefly hold a shared lock to distinguish a live
+    // supervisor from a stale journal. Give them time to drop the handle.
+    let limit = Instant::now() + Duration::from_millis(500);
+    loop {
+        match owner.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < limit => sleep(Duration::from_millis(5)),
+            Err(err) => return Err(err).context("supervisor already running"),
+        }
+    }
     for dir in ["data", "logs", "clients", "backups"] {
         fs::create_dir_all(home.join(dir))?;
     }
@@ -361,8 +370,12 @@ impl Supervisor {
             j.phase = Phase::Draining;
             Ok(())
         })?;
-        if let Some(mut server) = self.live.take() {
+        if let Some(server) = self.live.as_mut() {
+            // An explicitly deferred drain must leave the old leases and
+            // server intact. Loss of the control channel is reconciled by the
+            // next health check; do not start a competing process.
             server.control(Request::Drain, self.timing.readiness)?;
+            let drained = self.live.take();
             change(&self.home, |j| {
                 j.phase = Phase::Preparing;
                 Ok(())
@@ -372,7 +385,7 @@ impl Supervisor {
             snapshot::capture(&self.home.join("data"), tmp.path())?;
             fs::rename(tmp.path(), backups.join(&receipt.id))?;
             File::open(backups)?.sync_all()?;
-            drop(server);
+            drop(drained);
         }
         Ok(())
     }

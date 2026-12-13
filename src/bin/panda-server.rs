@@ -239,10 +239,63 @@ impl Server {
             payload: json!({"question": message}),
             extra: BTreeMap::new(),
         })?;
+        // The verified revision is downstream of the implementation. A fork
+        // needs both sides of that provenance chain, even after cleanup.
+        let mut citations = Vec::new();
+        for product in self.board.products(id)? {
+            let input = panda_board::Input {
+                product_id: product.id,
+                revision: product.revision,
+            };
+            for link in self.board.consumers(&input, true)? {
+                let downstream = self.board.get_product(link.product_id)?;
+                if downstream.kind == "verification" && downstream.revision == link.revision {
+                    citations.push(serde_json::to_value(downstream)?);
+                }
+            }
+        }
+        evidence["verification"] = json!(citations);
+        let mut sources = Vec::new();
+        for category in ["input_products", "products", "verification"] {
+            for p in evidence[category].as_array().into_iter().flatten() {
+                let Some(payload) = p["payload"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                else {
+                    continue;
+                };
+                if let Some(summary) = payload["summary"].as_str() {
+                    let text: String = summary.chars().take(1400).collect();
+                    sources.push(format!(
+                        "{} (card {}, product {} v{})\n{}",
+                        p["name"].as_str().unwrap_or("Evidence"),
+                        p["card_id"],
+                        p["id"],
+                        p["revision"],
+                        text
+                    ));
+                }
+            }
+        }
+        let (status, body) = if sources.is_empty() {
+            (
+                "pending",
+                "No published evidence yet. The question is saved on this fork.".to_owned(),
+            )
+        } else {
+            ("evidence", sources.join("\n\n"))
+        };
         let answer = transcript.append(EventInput {
-            event_id: answer_id, timestamp, conversation_id: conversation,
-            parent_event_id: Some(question_id), attempt_id: None, actor: "system".into(), kind: "message".into(),
-            operation: None, payload: json!({"status":"pending", "answer":"A semantic answer requires an agent; the recorded evidence is available below.", "evidence":evidence}), extra: BTreeMap::new(),
+            event_id: answer_id,
+            timestamp,
+            conversation_id: conversation,
+            parent_event_id: Some(question_id),
+            attempt_id: None,
+            actor: "system".into(),
+            kind: "message".into(),
+            operation: None,
+            payload: json!({"status":status, "answer":body, "evidence":evidence}),
+            extra: BTreeMap::new(),
         })?;
         Ok(json!({"question": question, "answer": answer}))
     }
@@ -255,6 +308,7 @@ impl Server {
             "release evidence exceeds the size limit"
         );
         let transcript = self.transcript(card)?;
+        pandaemon::runtime::recovery::confirm(&mut self.board, card, &evidence, now_seconds()?)?;
         let id = format!(
             "release-result:{}",
             hex::encode(Sha256::digest(deployment.as_bytes()))
@@ -352,6 +406,8 @@ impl Server {
 
     fn rehearsal(&mut self) -> Result<()> {
         let actor = Attribution::new("rehearsal");
+        // Include the additive session metadata in the fallback check.
+        pandaemon::runtime::metadata(1)?;
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         // A separate root ensures a copied production pause cannot affect this test.
         let project = self.board.create_project("Rehearsal", &actor)?;
@@ -437,10 +493,17 @@ impl Server {
         match request {
             Request::Probe => self.probe(),
             Request::Admit => {
+                ensure!(!self.rehearse, "cannot admit a rehearsal");
+                pandaemon::runtime::recovery::admit(
+                    &mut self.board,
+                    self.generation,
+                    now_seconds()?,
+                )?;
                 self.admitted = true;
                 Ok(Reply::Ok)
             }
             Request::Drain => {
+                pandaemon::runtime::recovery::drain(&self.board, now_seconds()?)?;
                 self.admitted = false;
                 Ok(Reply::Ok)
             }

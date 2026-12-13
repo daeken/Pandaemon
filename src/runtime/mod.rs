@@ -2,6 +2,7 @@
 //! the worker once. Only its digest is stored. No caller-supplied card, worker,
 //! model or generation participates in authorization after the claim.
 mod plan;
+pub mod recovery;
 
 use anyhow::{Context, Result, bail, ensure};
 use panda_board::{Attribution, Board, Claim, Column, Edit, Pause};
@@ -147,6 +148,9 @@ fn claim(
             )
             .optional()?;
         if retry_at.is_some_and(|t| t > now) && requested.is_none() {
+            continue;
+        }
+        if !transcript(card.id)?.pending_operations()?.is_empty() {
             continue;
         }
         let skill = panda_skills::builtin(&format!("system/{}", task.kind))?;
@@ -356,6 +360,10 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
             }
         }
         "deliver" => {
+            ensure!(
+                snapshot["job"]["kind"] != "release",
+                "only a confirmed supervisor receipt can close a release"
+            );
             let value = finish(board, &lease, &snapshot, msg["result"].clone(), now)?;
             db.execute("DELETE FROM runtime_sessions WHERE digest=?1", [key])?;
             Ok(value)

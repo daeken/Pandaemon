@@ -23,6 +23,13 @@ struct Cli {
 enum Action {
     /// Return the local journal even if the server and supervisor are offline.
     Status,
+    /// Check local credential readiness, without network traffic or token refresh.
+    Providers,
+    /// Make a single explicit provider call with a JSON object from stdin.
+    Invoke {
+        #[arg(value_parser=["openai","deepseek","jev"])]
+        provider: String,
+    },
     /// Stage an executable and enqueue a supervised trial. Repeat an ID to retrieve its receipt.
     Deploy {
         binary: PathBuf,
@@ -57,6 +64,8 @@ enum Action {
         #[arg(long)]
         actor: String,
     },
+    /// Open the bound card's own worktree or perform a local worker operation.
+    Workspace(LocalWorkspace),
     /// Show the board.
     Board,
     /// Add a child card.
@@ -139,6 +148,9 @@ enum Action {
     },
     /// Run the local Codex worker loop.
     Run {
+        /// Use the current Marten OpenAI subscription token for text-only jobs.
+        #[arg(long)]
+        marten_text: bool,
         #[arg(long)]
         repo: PathBuf,
         #[arg(long, default_value = "HEAD")]
@@ -148,6 +160,68 @@ enum Action {
         #[arg(long)]
         once: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct LocalWorkspace {
+    #[arg(long)]
+    ticket: PathBuf,
+    #[arg(long)]
+    repo: PathBuf,
+    #[arg(long, default_value = "HEAD")]
+    base: String,
+    #[command(subcommand)]
+    command: Option<WorkspaceAction>,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Read a trusted Bash program from stdin and run it once under an operation ID.
+    Bash { #[arg(long)] operation: String },
+    /// Commit the card's changes to its durable local ref.
+    Commit { #[arg(long)] message: String },
+    /// Cherry-pick the exact input revision into this integration worktree.
+    Integrate,
+}
+
+impl LocalWorkspace {
+    fn execute(self, home:&Path)->Result<Value> {
+        use panda_worker::{Workspace,SessionBinding};
+        use std::io::Read;
+        let token = session(Some(&self.ticket))?;
+        let assignment = agent(home,json!({"op":"call_tool","session":token,"name":"assignment","args":{}}))?;
+        let id = assignment["card"]["id"].as_i64().context("missing card")?;
+        let kind = assignment["job"]["kind"].as_str().context("missing card type")?;
+        let input_commit = |name:&str|->Result<String>{
+            let product = assignment["inputs"].as_array().context("missing inputs")?.iter().find(|p|p["name"]==name).context("missing product")?;
+            let result: Value = serde_json::from_str(product["payload"].as_str().context("missing payload")?)?;
+            let sha = result["commit"].as_str().context("missing commit")?;
+            ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit()),"invalid commit");
+            Ok(sha.to_string())
+        };
+        let base = if kind=="verification" {input_commit("integrated-revision")?} else {self.base};
+        let workspace = Workspace::open(&home.join("workspaces"), &self.repo, id, &base)?;
+        match self.command {
+            None => Ok(json!({"card":id, "path":workspace.path(), "base":base})),
+            Some(WorkspaceAction::Bash{operation}) => {
+                let mut script=String::new();
+                std::io::stdin().read_to_string(&mut script)?;
+                let binding = SessionBinding { panda:std::env::current_exe()?, socket:home.to_path_buf(),session:token };
+                let result = workspace.bash_with_session(&operation,&script,&binding)?;
+                Ok(json!({"exit_code":result.exit_code,"stdout":String::from_utf8_lossy(&result.stdout),
+                    "stderr":String::from_utf8_lossy(&result.stderr),"stdout_truncated":result.stdout_truncated,
+                    "stderr_truncated":result.stderr_truncated}))
+            }
+            Some(WorkspaceAction::Commit{message}) => {
+                ensure!(kind=="implementation","requires an implementation card");
+                Ok(json!({"commit":workspace.commit(&message)?}))
+            }
+            Some(WorkspaceAction::Integrate) => {
+                ensure!(kind=="integration","requires an integration card");
+                Ok(json!({"commit":workspace.cherry_pick(&input_commit("implementation")?)?}))
+            }
+        }
+    }
 }
 
 fn session(ticket: Option<&Path>) -> Result<String> {
@@ -189,29 +263,42 @@ fn claim(home: &Path, worker: String, card: Option<i64>, ticket: &Path) -> Resul
         .mode(0o600)
         .open(ticket)
         .context("create private ticket")?;
-    let mut result = agent(home, json!({"op": "claim", "worker": worker, "card": card}))?;
-    if result.is_null() {
-        drop(file);
-        fs::remove_file(ticket).context("remove unused ticket")?;
-        return Ok(result);
+    let outcome = (|| -> Result<Option<Value>> {
+        let mut result = agent(home, json!({"op": "claim", "worker": worker, "card": card}))?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        let object = result.as_object_mut().context("invalid claim response")?;
+        let secret = object
+            .remove("session")
+            .context("claim response missing session")?;
+        let secret = secret.as_str().context("invalid claim session")?;
+        ensure!(!secret.is_empty(), "empty claim session");
+        file.write_all(secret.as_bytes())
+            .context("write claim ticket")?;
+        file.sync_all().context("flush claim ticket")?;
+        let parent = ticket
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?
+            .sync_all()
+            .context("flush ticket directory")?;
+        Ok(Some(result))
+    })();
+    drop(file);
+    match outcome {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => {
+            fs::remove_file(ticket).context("remove unused ticket")?;
+            Ok(Value::Null)
+        }
+        Err(error) => {
+            fs::remove_file(ticket)
+                .with_context(|| format!("failed to remove ticket after claim error: {error:#}"))?;
+            Err(error.context("claim failed; its outcome may require reconciliation"))
+        }
     }
-    let object = result.as_object_mut().context("invalid claim response")?;
-    let secret = object
-        .remove("session")
-        .context("claim response missing session")?;
-    let secret = secret.as_str().context("invalid claim session")?;
-    ensure!(!secret.is_empty(), "empty claim session");
-    file.write_all(secret.as_bytes())
-        .context("write claim ticket")?;
-    file.sync_all().context("flush claim ticket")?;
-    let parent = ticket
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(parent)?
-        .sync_all()
-        .context("flush ticket directory")?;
-    Ok(result)
 }
 
 fn main() -> Result<()> {
@@ -227,6 +314,13 @@ fn main() -> Result<()> {
             .or(cli.home),
     )?;
     let result = match cli.command {
+        Action::Workspace(options) => options.execute(&home)?,
+        Action::Providers => pandaemon::marten::status(&pandaemon::marten_secrets()?)?,
+        Action::Invoke { provider } => {
+            let input: Value =
+                serde_json::from_reader(std::io::stdin().lock()).context("expected JSON input")?;
+            pandaemon::marten::request(&pandaemon::marten_secrets()?, &provider, &input)?
+        }
         Action::Status => {
             let mut status = serde_json::to_value(releases::read(&home)?)?;
             status["supervisor_running"] = releases::supervisor_running(&home)?.into();
@@ -342,6 +436,7 @@ fn main() -> Result<()> {
             )?
         }
         Action::Run {
+            marten_text,
             repo,
             base,
             codex,
@@ -359,10 +454,57 @@ fn main() -> Result<()> {
                         PathBuf::from("codex")
                     }
                 });
-            pandaemon::runner::run(&home, &repo, &base, &codex, once)?;
+            let secrets = marten_text.then(pandaemon::marten_secrets).transpose()?;
+            pandaemon::runner::run(&home, &repo, &base, &codex, once, secrets.as_deref())?;
             return Ok(());
         }
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_claim_removes_ticket_without_overwriting_existing_files() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let ticket = home.path().join("ticket");
+        assert!(claim(home.path(), "test".into(), None, &ticket).is_err());
+        assert!(!ticket.exists());
+        fs::write(&ticket, "existing")?;
+        assert!(claim(home.path(), "test".into(), None, &ticket).is_err());
+        assert_eq!(fs::read_to_string(ticket)?, "existing");
+        Ok(())
+    }
+
+    #[test]
+    fn command_line_parses_worker_and_board_controls() {
+        for args in [
+            vec!["panda", "add", "1", "--title", "work", "--actor", "human"],
+            vec![
+                "panda",
+                "next",
+                "--worker",
+                "w",
+                "--card",
+                "2",
+                "--ticket",
+                "/tmp/ticket",
+            ],
+            vec![
+                "panda",
+                "call",
+                "card",
+                "--args",
+                "{}",
+                "--ticket",
+                "/tmp/ticket",
+            ],
+            vec!["panda", "run", "--repo", ".", "--once"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+    }
 }
