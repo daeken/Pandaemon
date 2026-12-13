@@ -81,15 +81,29 @@ struct Card: Decodable, Identifiable, Hashable {
 struct Board: Decodable {
     let cards: [Card]
     let truncated: Int
+    let totalCards: Int?
 
-    enum CodingKeys: String, CodingKey { case cards, truncated }
+    enum CodingKeys: String, CodingKey {
+        case cards, truncated
+        case totalCards = "total_cards"
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         cards = try values.decode([Card].self, forKey: .cards)
-        truncated = try values.decodeIfPresent(Int.self, forKey: .truncated) ?? 0
+        let explicitTruncated = try values.decodeIfPresent(Int.self, forKey: .truncated)
+        truncated = explicitTruncated ?? 0
         if truncated < 0 {
             throw DecodingError.dataCorruptedError(forKey: .truncated, in: values, debugDescription: "Omitted card count cannot be negative")
+        }
+        totalCards = try values.decodeIfPresent(Int.self, forKey: .totalCards)
+        if let totalCards {
+            guard totalCards >= cards.count else {
+                throw DecodingError.dataCorruptedError(forKey: .totalCards, in: values, debugDescription: "Board total is less than returned card count")
+            }
+            if let explicitTruncated, totalCards - cards.count != explicitTruncated {
+                throw DecodingError.dataCorruptedError(forKey: .totalCards, in: values, debugDescription: "Board total is inconsistent with omitted card count")
+            }
         }
     }
 }
