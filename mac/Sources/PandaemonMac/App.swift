@@ -115,6 +115,31 @@ struct MainView: View {
     }
 }
 
+struct WaitingNotice: View {
+    let card: Card
+
+    var body: some View {
+        if card.waitingReason != nil || card.retryEligibility != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                if let reason = card.waitingReason {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: card.column == "Blocked" ? "hand.raised" : "clock")
+                            .foregroundColor(.orange)
+                        Text(verbatim: reason).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let date = card.retryEligibility {
+                    Text("Retry eligible from \(date.formatted(date: .abbreviated, time: .standard))")
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.callout)
+            .textSelection(.enabled)
+        }
+    }
+}
+
 struct CardTile: View {
     @EnvironmentObject private var store: Store
     let card: Card
@@ -129,6 +154,7 @@ struct CardTile: View {
                 if card.pause == "Paused" { Image(systemName: "pause.circle.fill").foregroundColor(.orange) }
                 if card.blockedDescendants > 0 { Label("\(card.blockedDescendants)", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
             }.font(.caption).foregroundColor(.secondary)
+            WaitingNotice(card: card)
             HStack {
                 Text(card.childProgressText).font(.caption).foregroundColor(.secondary)
                 Spacer()

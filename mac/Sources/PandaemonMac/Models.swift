@@ -1,5 +1,15 @@
 import Foundation
 
+struct Waiting: Decodable, Hashable {
+    let reason: String?
+    let retryAt: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case reason
+        case retryAt = "retry_at"
+    }
+}
+
 struct Card: Decodable, Identifiable, Hashable {
     let id: Int
     let parentID: Int?
@@ -11,11 +21,12 @@ struct Card: Decodable, Identifiable, Hashable {
     let completedChildren: Int?
     let totalChildren: Int?
     let reasons: [String]
+    let waiting: Waiting?
     let kind: String
     let description: String
 
     enum CodingKeys: String, CodingKey {
-        case id, title, column, pause, revision, reasons, kind, description
+        case id, title, column, pause, revision, reasons, kind, description, waiting
         case parentID = "parent_id"
         case blockedDescendants = "blocked_descendants"
         case completedChildren = "completed_children"
@@ -41,9 +52,24 @@ struct Card: Decodable, Identifiable, Hashable {
         if let completed = completedChildren, let total = totalChildren, completed > total {
             throw DecodingError.dataCorruptedError(forKey: .completedChildren, in: values, debugDescription: "Completed child count exceeds total")
         }
+        waiting = try values.decodeIfPresent(Waiting.self, forKey: .waiting)
         reasons = try values.decodeIfPresent([String].self, forKey: .reasons) ?? []
         kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "card"
         description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
+
+    var waitingReason: String? {
+        guard let reason = waiting?.reason,
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return reason
+    }
+
+    // The time gates a possible retry. It does not schedule a dispatch.
+    var retryEligibility: Date? {
+        guard column == "Backlog" || column == "Ready",
+              pause != "Paused", reasons.isEmpty,
+              let seconds = waiting?.retryAt else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(seconds))
     }
 
     var childProgressText: String {

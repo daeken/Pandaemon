@@ -86,3 +86,45 @@ final class PandaemonMacTests: XCTestCase {
         XCTAssertThrowsError(try cli.run(["board"]))
     }
 }
+
+extension PandaemonMacTests {
+    private func decodeWaiting(column: String = "Backlog", pause: String = "Inherit",
+                               reasons: [String] = [], waiting: Any? = nil) throws -> Card {
+        var object: [String: Any] = ["id": 1, "title": "Check", "column": column, "pause": pause,
+                                      "reasons": reasons, "completed_children": 2, "total_children": 3]
+        object["waiting"] = waiting
+        return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    func testWaitingIsOptionalAndReasonSurvivesMissingRetryTime() throws {
+        XCTAssertNil(try decodeWaiting().waiting)
+        XCTAssertNil(try decodeWaiting(waiting: NSNull()).waitingReason)
+        let reason = "**literal** retry reason"
+        for record: [String: Any] in [["reason": reason], ["reason": reason, "retry_at": NSNull()]] {
+            let card = try decodeWaiting(waiting: record)
+            XCTAssertEqual(card.waitingReason, reason)
+            XCTAssertNil(card.retryEligibility)
+            XCTAssertEqual(card.childProgressText, "2 of 3 children complete")
+        }
+    }
+
+    func testUnixTimeIsEligibilityOnly() throws {
+        for column in ["Ready", "Backlog"] {
+            for seconds in [1_797_152_542, 4_102_444_800, 1] {
+                let card = try decodeWaiting(column: column, waiting: ["reason": "Delayed", "retry_at": seconds])
+                XCTAssertEqual(card.retryEligibility, Date(timeIntervalSince1970: Double(seconds)))
+            }
+        }
+    }
+
+    func testManualWorkOwnPauseAndInheritedPauseKeepReasonOnly() throws {
+        let record: [String: Any] = ["reason": "Check worktree", "retry_at": 1_797_152_542]
+        for card in [try decodeWaiting(column: "Blocked", waiting: record),
+                     try decodeWaiting(pause: "Paused", waiting: record),
+                     try decodeWaiting(pause: "Inherit", reasons: ["paused by card 1"], waiting: record),
+                     try decodeWaiting(reasons: ["missing input"], waiting: record)] {
+            XCTAssertNil(card.retryEligibility)
+            XCTAssertEqual(card.waitingReason, "Check worktree")
+        }
+    }
+}
