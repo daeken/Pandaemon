@@ -167,7 +167,12 @@ fn marker(home: &Path, card: i64) -> PathBuf {
     home.join("runner-pending").join(format!("{card}"))
 }
 
+#[cfg(test)]
 fn start_marker(home: &Path, card: i64) -> Result<PathBuf> {
+    Ok(start_locked_marker(home, card, crate::resume_integration::MARKER)?.0)
+}
+
+fn start_locked_marker(home: &Path, card: i64, contents: &[u8]) -> Result<(PathBuf, File)> {
     let dir = home.join("runner-pending");
     fs::create_dir_all(&dir)?;
     File::open(home)?.sync_all()?;
@@ -176,10 +181,11 @@ fn start_marker(home: &Path, card: i64) -> Result<PathBuf> {
         .create_new(true)
         .write(true)
         .open(&path)?;
-    file.write_all(b"execution may require reconciliation\n")?;
+    file.try_lock()?;
+    file.write_all(contents)?;
     file.sync_all()?;
     File::open(&dir)?.sync_all()?;
-    Ok(path)
+    Ok((path, file))
 }
 
 fn clear_marker(path: &Path) -> Result<()> {
@@ -532,6 +538,18 @@ fn process_claim(
     invoke: &mut Invoke<'_>,
     send: &mut SendRequest<'_>,
 ) -> Result<bool> {
+    process_claim_with_mode(home, repo, base, claim, invoke, send, true)
+}
+
+fn process_claim_with_mode(
+    home: &Path,
+    repo: &Path,
+    base: &str,
+    claim: Value,
+    invoke: &mut Invoke<'_>,
+    send: &mut SendRequest<'_>,
+    native: bool,
+) -> Result<bool> {
     // Retain only the token needed for a bounded server request; never log it.
     let session = claim
         .get("session")
@@ -554,8 +572,29 @@ fn process_claim(
         );
         return Ok(false);
     }
-    let pending = match start_marker(home, job.card) {
-        Ok(path) => path,
+    use crate::resume_integration::{MARKER, implementation::native_marker};
+    let recoverable = native
+        && job.kind == "implementation"
+        && job.input["job"]["key"] == "implement"
+        && feature_job(&job)
+        && job.input["generation"].as_i64() == Some(1)
+        && crate::resume_integration::full_oid(base);
+    let contents = if recoverable {
+        job.input["card"]["revision"]
+            .as_i64()
+            .filter(|r| *r > 0)
+            .map(|r| native_marker(r, base))
+    } else {
+        None
+    };
+    // Hold the marker inode lock until the last possible write and delivery.
+    // The native route has in-process file tools, not detached shell children.
+    let (pending, _writer) = match start_locked_marker(
+        home,
+        job.card,
+        contents.as_deref().unwrap_or(MARKER),
+    ) {
+        Ok(marker) => marker,
         Err(_) => {
             let _ = send(
                 json!({"op":"release","session":session,"blocked":true,"reason":"worker could not establish safe execution state"}),
@@ -817,7 +856,7 @@ pub fn run(
                             }
                             crate::native::invoke(&crate::auth::secrets(&home), path, prompt, writable, heartbeat)
                         };
-                        process_claim(&home, &repo, &base, claim, &mut invoke, &mut send)
+                        process_claim_with_mode(&home, &repo, &base, claim, &mut invoke, &mut send, codex.is_none())
                     }));
                     if !matches!(work, Ok(Ok(_))) {
                         if let Some(session) = session { let _ = local::board(&home, Request::Agent(json!({"op":"release","session":session,"blocked":true,"reason":"worker stopped and requires reconciliation"}))); }
@@ -939,6 +978,59 @@ mod tests {
 
     fn claim(id: i64, kind: &str, inputs: Value) -> Value {
         json!({"session":"private-token","card":{"id":id,"title":"fixture"},"job":{"kind":kind,"description":"task"},"skill":{},"inputs":inputs,"context":[]})
+    }
+
+    #[test]
+    fn native_implementation_locks_versioned_marker_until_writer_returns() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let mut assignment = claim(41, "implementation", json!([]));
+        assignment["card"]["revision"] = json!(7);
+        assignment["job"]["key"] = json!("implement");
+        assignment["job"]["feature"] = json!({"title":"Retain the edit"});
+        assignment["feature_criteria"] = json!([{"id":"goal","requirement":"Retain the edit"}]);
+        assignment["generation"] = json!(1);
+        for (native, id) in [(true, 41), (false, 42)] {
+            assignment["card"]["id"] = json!(id);
+            let pending = marker(&home, id);
+            assert!(!process_claim_with_mode(
+                &home,
+                &repo,
+                &base,
+                assignment.clone(),
+                &mut |path, _, writable, _| {
+                    assert!(writable);
+                    let bytes = fs::read(&pending)?;
+                    if native {
+                        assert_eq!(
+                            bytes,
+                            crate::resume_integration::implementation::native_marker(7, &base)
+                        );
+                    } else {
+                        assert_eq!(bytes, crate::resume_integration::MARKER);
+                    }
+                    assert!(File::open(&pending)?.try_lock().is_err());
+                    fs::write(path.join("retained.txt"), "retained")?;
+                    Ok(r#"{"summary":"retained edit"}"#.into())
+                },
+                &mut |message| match message["op"].as_str().unwrap() {
+                    "heartbeat" => Ok(json!({"expires_at":i64::MAX})),
+                    "deliver" | "release" => {
+                        assert!(File::open(&pending)?.try_lock().is_err());
+                        bail!("server went away")
+                    }
+                    _ => panic!("unexpected operation"),
+                },
+                native
+            )?);
+            assert!(File::open(&pending)?.try_lock().is_ok());
+            assert_eq!(
+                fs::read_to_string(
+                    home.join(format!("workspaces/card-{id}/worktree/retained.txt"))
+                )?,
+                "retained"
+            );
+        }
+        Ok(())
     }
 
     #[test]

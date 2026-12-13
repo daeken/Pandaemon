@@ -207,6 +207,27 @@ enum Action {
         #[arg(long, value_name = "RUN_ID", value_parser = clap::value_parser!(u64).range(1..))]
         evidence_run: Option<u64>,
     },
+    /// Deliver one operator-reviewed implementation commit after supervised interruption.
+    ResumeImplementation {
+        #[arg(long, value_parser = clap::value_parser!(i64).range(2..))]
+        card: i64,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(2..))]
+        feature_card: i64,
+        #[arg(long)]
+        repo: PathBuf,
+        /// Exact full Git SHA used to open the original native workspace.
+        #[arg(long)]
+        base: String,
+        /// Exact full SHA of the reviewed commit in the retained checkout.
+        #[arg(long)]
+        commit: String,
+        /// Operator's evidence and limitations, without claiming unrun checks.
+        #[arg(long)]
+        summary: String,
+        /// Consent to deliver the exact reviewed commit as this implementation.
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        confirm_reviewed: bool,
+    },
     /// Run the native worker with Pandaemon credentials.
     Run {
         /// Submit a verified release through the local supervisor when all active work drains.
@@ -630,6 +651,28 @@ fn main() -> Result<()> {
             )?;
             json!({"card":card,"feature_card":feature_card,"commit":commit,
                 "product_id":delivery.id,"product_revision":delivery.revision,"promoted":false})
+        }
+        Action::ResumeImplementation {
+            card,
+            feature_card,
+            repo,
+            base,
+            commit,
+            summary,
+            confirm_reviewed,
+        } => {
+            let delivery = pandaemon::resume_integration::implementation::run(
+                &home,
+                &repo,
+                card,
+                feature_card,
+                &base,
+                &commit,
+                &summary,
+                confirm_reviewed,
+            )?;
+            json!({"card":card,"feature_card":feature_card,"commit":commit,
+                "product_id":delivery.id,"product_revision":delivery.revision})
         }
         Action::Run {
             self_deploy,

@@ -25,6 +25,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) const IMPLEMENTATION_RECOVERY_CLAIM: &str = "claim-implementation-recovery-v1";
 const TTL: i64 = 600;
 
 fn database() -> Result<Connection> {
@@ -72,7 +73,11 @@ fn job(db: &Connection, id: i64) -> Result<Job> {
 
 pub fn metadata(id: i64) -> Result<Value> {
     let db = database()?;
-    let mut value = serde_json::to_value(job(&db, id)?)?;
+    let task = job(&db, id)?;
+    let mut value = serde_json::to_value(&task)?;
+    if task.kind == "implementation" && task.feature.is_some() {
+        value["implementation_recovery_cas"] = json!(1);
+    }
     if let Some((retry, reason)) = db
         .query_row(
             "SELECT retry_at,reason FROM runtime_queue WHERE card_id=?1",
@@ -137,12 +142,47 @@ fn claim(
         "invalid worker"
     );
     let requested = msg["card"].as_i64();
+    // Optional comparison for an exact operator reclaim; never turn malformed
+    // preconditions into a generic claim. The admitted writer serializes this
+    // comparison and the normal transactional Board::claim below.
+    let expected = if msg["op"] == IMPLEMENTATION_RECOVERY_CLAIM {
+        ensure!(msg.get("session").is_none(), "expected an operator request");
+        ensure!(
+            requested.is_some_and(|id| id > 0),
+            "conditional claim requires a card"
+        );
+        Some((
+            msg["expected_revision"]
+                .as_i64()
+                .filter(|v| *v > 0)
+                .context("expected card revision required")?,
+            msg["previous_generation"]
+                .as_i64()
+                .filter(|v| *v > 0)
+                .context("previous generation required")?,
+        ))
+    } else {
+        None
+    };
     let cards = board.eligible_cards(now)?;
     for card in cards {
         if requested.is_some_and(|id| id != card.id) {
             continue;
         }
+        if let Some((revision, generation)) = expected
+            && (card.revision != revision
+                || card.column != Column::Backlog
+                || !board
+                    .attempts(card.id)?
+                    .last()
+                    .is_some_and(|a| a.generation == generation && a.ended))
+        {
+            continue;
+        }
         let task = job(db, card.id)?;
+        if expected.is_some() && (task.kind != "implementation" || task.feature.is_none()) {
+            continue;
+        }
         if task.kind == "project" || (task.kind == "release" && requested.is_none()) {
             continue;
         }
@@ -320,7 +360,7 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
         );
         return feature::start(board, &msg);
     }
-    if op == "claim" {
+    if op == "claim" || op == IMPLEMENTATION_RECOVERY_CLAIM {
         return claim(board, &db, &msg, activation, now);
     }
     let key = digest(msg["session"].as_str().context("session required")?);
