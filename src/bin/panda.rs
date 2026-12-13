@@ -184,6 +184,10 @@ enum Action {
         codex: Option<PathBuf>,
         #[arg(long)]
         once: bool,
+        /// Run only direct children of this feature card, without verification or release.
+        #[arg(long, requires = "once", conflicts_with_all = ["self_deploy", "codex"],
+              value_parser = clap::value_parser!(i64).range(1..))]
+        feature_card: Option<i64>,
     },
 }
 
@@ -553,7 +557,11 @@ fn main() -> Result<()> {
             base,
             codex,
             once,
+            feature_card,
         } => {
+            if let Some(parent) = feature_card {
+                return pandaemon::runner::run_feature_once(&home, &repo, &base, parent);
+            }
             let codex = codex
                 .map(|path| {
                     path.canonicalize()
@@ -582,6 +590,29 @@ mod tests {
         assert!(claim(home.path(), "test".into(), None, &ticket).is_err());
         assert_eq!(fs::read_to_string(ticket)?, "existing");
         Ok(())
+    }
+
+    #[test]
+    fn feature_card_requires_positive_id_and_native_once_without_deploy() {
+        let run = ["panda", "run", "--repo", ".", "--feature-card"];
+        for extra in [
+            &["7"][..],
+            &["0", "--once"],
+            &["-7", "--once"],
+            &["7", "--once", "--self-deploy"],
+            &["7", "--once", "--codex", "codex"],
+        ] {
+            assert!(Cli::try_parse_from(run.into_iter().chain(extra.iter().copied())).is_err());
+        }
+        let cli = Cli::try_parse_from(run.into_iter().chain(["7", "--once"])).unwrap();
+        assert!(matches!(
+            cli.command,
+            Action::Run {
+                feature_card: Some(7),
+                once: true,
+                ..
+            }
+        ));
     }
 
     #[test]

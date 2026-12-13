@@ -74,6 +74,8 @@ impl Harness {
     }
     fn cmd(&self, args: &[&str]) -> Output {
         Command::new(PANDA)
+            .env_remove("PANDA_SOCKET")
+            .env_remove("PANDA_SESSION")
             .arg("--home")
             .arg(self.home())
             .args(args)
@@ -528,6 +530,54 @@ fn unrecoverable_writer_lock_does_not_blame_either_release() {
     let generation = failed["generation"].clone();
     thread::sleep(Duration::from_millis(700));
     assert_eq!(h.status()["generation"], generation);
+}
+
+#[test]
+fn native_feature_once_leaves_waiting_child_and_unrelated_stale_claim_untouched() {
+    let h = Harness::new(250);
+    h.confirmed(&h.server, "initial");
+    let feature = |id: &str| h.ok(&["feature", "--id", id, "--title", id, "--actor", "Test"]);
+    let unrelated = feature("other-feature")["planning"].as_i64().unwrap();
+    let scoped = feature("scoped-feature");
+    let child = scoped["planning"].as_i64().unwrap();
+    let database = h.home().join("data/board.sqlite");
+    // Seed an expired claim and future retry in the disposable server only.
+    panda_board::Board::open(&database)
+        .unwrap()
+        .claim(unrelated, "old-test-worker", 1, 1)
+        .unwrap();
+    let db = rusqlite::Connection::open(database).unwrap();
+    db.execute(
+        "INSERT INTO runtime_queue(card_id,retry_at,reason) VALUES(?1,?2,'fixture backoff')",
+        rusqlite::params![child, i64::MAX],
+    )
+    .unwrap();
+    let before = h.ok(&["board"]);
+    let cards = before["cards"].as_array().unwrap();
+    let card = |id| cards.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!(card(unrelated)["column"], "InProgress");
+    assert_eq!(card(unrelated)["reasons"], serde_json::json!([]));
+    assert_eq!(card(child)["reasons"], serde_json::json!([]));
+    assert_eq!(card(child)["waiting"]["retry_at"], i64::MAX);
+    let result = h.cmd(&[
+        "run",
+        "--repo",
+        h.home().to_str().unwrap(),
+        "--feature-card",
+        &scoped["feature"].to_string(),
+        "--once",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(h.ok(&["board"]), before);
+    let claims: i64 = db
+        .query_row("SELECT COUNT(*) FROM claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(claims, 1, "the scoped runner must not claim either card");
+    assert!(!h.home().join("runner-pending").exists());
 }
 
 #[test]

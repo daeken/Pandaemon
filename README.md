@@ -68,6 +68,14 @@ Point the worker at a Git repository containing the intended base commit. Uncomm
 
 Omit `--once` to keep polling. The worker can dispatch independent eligible cards concurrently. Pauses are checked at claim and heartbeat boundaries. The runner is a separate process from the server and must be running for autonomous dispatch. Review waiting reasons and retained work before clearing any interrupted operation. A worker with an ambiguous execution marker stops for reconciliation.
 
+To drain just one feature on an already-running server, use the numeric parent card ID returned in `feature` by `panda feature`:
+
+```sh
+panda --home "$PANDAEMON_HOME" run --repo "$REPO" --feature-card "$FEATURE_CARD" --once
+```
+
+This native-only mode claims eligible direct children by ID and refreshes the board as the feature expands. It leaves pending reconciliation markers and future retries alone, does not claim verification or release cards, and exits when it cannot make progress. It cannot be combined with `--codex` or `--self-deploy`. Use an updated CLI; the existing server does not need to be replaced.
+
 The native worker uses Pandaemon’s OpenAI subscription login and bounded worktree file tools. Only implementation can write files. It has no shell or test execution tool. **Native verification blocks rather than accepting a model verdict for unrun tests.** Use a trusted external verifier on the exact integration revision. The isolated verification prototype is unavailable and has no host fallback. The explicit `--codex PATH` legacy adapter is separate and is never selected automatically.
 
 `panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings. DeepSeek and Jev require explicit requests and can incur charges. Keep credentials out of card text, prompts, scripts, logs and deliverables.

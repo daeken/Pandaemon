@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail, ensure};
 use panda_worker::Workspace;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const SUMMARY_LIMIT: usize = 32 * 1024;
@@ -283,7 +284,7 @@ fn process_claim(
     claim: Value,
     invoke: &mut Invoke<'_>,
     send: &mut SendRequest<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     // Retain only the token needed for a bounded server request; never log it.
     let session = claim
         .get("session")
@@ -296,7 +297,7 @@ fn process_claim(
             let _ = send(
                 json!({"op":"release","session":session,"reason":"worker could not prepare this job"}),
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     if marker(home, job.card).exists() {
@@ -304,7 +305,7 @@ fn process_claim(
         let _ = send(
             json!({"op":"release","session":session,"blocked":true,"reason":"prior worker execution requires reconciliation"}),
         );
-        return Ok(());
+        return Ok(false);
     }
     let pending = match start_marker(home, job.card) {
         Ok(path) => path,
@@ -312,7 +313,7 @@ fn process_claim(
             let _ = send(
                 json!({"op":"release","session":session,"blocked":true,"reason":"worker could not establish safe execution state"}),
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     match perform(home, repo, base, &job, invoke, send) {
@@ -320,11 +321,11 @@ fn process_claim(
             // A failed or timed-out reply may have committed; retain the marker.
             if send(json!({"op":"deliver","session":session,"result":result})).is_ok() {
                 clear_marker(&pending)?;
-            } else {
-                let _ = send(
-                    json!({"op":"release","session":session,"blocked":true,"reason":"delivery outcome requires reconciliation"}),
-                );
+                return Ok(true);
             }
+            let _ = send(
+                json!({"op":"release","session":session,"blocked":true,"reason":"delivery outcome requires reconciliation"}),
+            );
         }
         Err(_)
             if matches!(
@@ -347,7 +348,153 @@ fn process_claim(
             );
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Run native work for just the direct children of a feature on the current server.
+/// No verification, release jobs, or deployment are supported in this mode.
+pub fn run_feature_once(home: &Path, repo: &Path, base: &str, parent: i64) -> Result<()> {
+    ensure!(
+        home.is_dir() && repo.is_dir(),
+        "home and repository must exist"
+    );
+    let mut invoke =
+        |path: &Path, prompt: &str, writable, heartbeat: &mut dyn FnMut() -> Result<()>| {
+            crate::native::invoke(
+                &crate::auth::secrets(home),
+                path,
+                prompt,
+                writable,
+                heartbeat,
+            )
+        };
+    drain_feature(
+        home,
+        repo,
+        base,
+        parent,
+        &mut |request| local::board(home, request),
+        &mut || {
+            crate::auth::refresh(home).map_err(|_| {
+                anyhow::anyhow!("OpenAI unavailable; check Pandaemon Settings before running work")
+            })
+        },
+        &mut invoke,
+    )
+}
+
+fn drain_feature(
+    home: &Path,
+    repo: &Path,
+    base: &str,
+    parent: i64,
+    request: &mut dyn FnMut(Request) -> Result<Value>,
+    ready: &mut dyn FnMut() -> Result<()>,
+    invoke: &mut Invoke<'_>,
+) -> Result<()> {
+    ensure!(parent > 0, "feature parent ID must be positive");
+    let mut attempted = HashSet::new();
+    let mut provider_ready = false;
+    loop {
+        let board = request(Request::Board)?;
+        ensure!(
+            board["truncated"].as_u64() == Some(0),
+            "a complete Board snapshot is required for scoped dispatch"
+        );
+        let cards = board["cards"]
+            .as_array()
+            .context("invalid Board snapshot")?;
+        let parent_card = cards
+            .iter()
+            .find(|c| c["id"].as_i64() == Some(parent))
+            .with_context(|| format!("feature parent #{parent} is not on the board"))?;
+        // Both `feature` and the older `bootstrap` mark the parent this way.
+        ensure!(
+            parent_card["parent_id"].as_i64() == Some(1)
+                && parent_card["kind"] == "project"
+                && parent_card["key"] == "feature",
+            "card #{parent} is not a feature parent"
+        );
+        if parent_card["column"] == "Blocked" || parent_card["paused"] == true {
+            eprintln!("feature #{parent} is blocked or paused");
+            return Ok(());
+        }
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        let mut candidate = None;
+        for card in cards {
+            if card["parent_id"].as_i64() != Some(parent) {
+                continue;
+            }
+            let Some(id) = card["id"].as_i64().filter(|&id| id > 0 && id != parent) else {
+                continue;
+            };
+            let Some(kind) = card["kind"].as_str() else {
+                continue;
+            };
+            if attempted.contains(&id)
+                || !matches!(
+                    kind,
+                    "planning"
+                        | "specification"
+                        | "revision"
+                        | "review"
+                        | "implementation"
+                        | "integration"
+                )
+                || !card["reasons"].as_array().is_some_and(Vec::is_empty)
+            {
+                continue;
+            }
+            // Exact claims bypass the server's retry gate. Honor it from the
+            // Board snapshot and fail closed on an unrecognized waiting shape.
+            if !card["waiting"].is_null()
+                && !card["waiting"]["retry_at"]
+                    .as_i64()
+                    .is_some_and(|retry| retry <= now)
+            {
+                continue;
+            }
+            match fs::symlink_metadata(marker(home, id)) {
+                Ok(_) => {
+                    eprintln!(
+                        "card #{id} has a pending execution marker; skipping for reconciliation"
+                    );
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("check pending execution marker"),
+            }
+            candidate = Some((id, kind));
+            break;
+        }
+        let Some((id, kind)) = candidate else {
+            eprintln!("no eligible native work for feature #{parent}");
+            return Ok(());
+        };
+        if !provider_ready {
+            ready()?;
+            provider_ready = true;
+            // Refresh the snapshot just before claiming; auth may have blocked.
+            continue;
+        }
+        attempted.insert(id);
+        let mut send = |payload| request(Request::Agent(payload));
+        let claim = send(json!({"op":"claim","worker":"terra-local","card":id}))?;
+        if claim.is_null() {
+            continue;
+        }
+        ensure!(
+            claim["card"]["id"].as_i64() == Some(id)
+                && claim["card"]["parent_id"].as_i64() == Some(parent)
+                && claim["job"]["kind"] == kind,
+            "unexpected scoped claim response for card #{id}; let the lease expire and reconcile"
+        );
+        if !process_claim(home, repo, base, claim, invoke, &mut send)? {
+            // Do not spin on backoff or an ambiguous execution in a one-shot run.
+            return Ok(());
+        }
+        provider_ready = false;
+    }
 }
 
 /// Continuously claim eligible jobs and run each concurrently. `once` drains
@@ -423,7 +570,7 @@ pub fn run(
                         };
                         process_claim(&home, &repo, &base, claim, &mut invoke, &mut send)
                     }));
-                    if !matches!(work, Ok(Ok(()))) {
+                    if !matches!(work, Ok(Ok(_))) {
                         if let Some(session) = session { let _ = local::board(&home, Request::Agent(json!({"op":"release","session":session,"blocked":true,"reason":"worker stopped and requires reconciliation"}))); }
                         eprintln!("worker stopped; reconciliation may be required");
                     }
@@ -543,6 +690,211 @@ mod tests {
 
     fn claim(id: i64, kind: &str, inputs: Value) -> Value {
         json!({"session":"private-token","card":{"id":id,"title":"fixture"},"job":{"kind":kind,"description":"task"},"skill":{},"inputs":inputs,"context":[]})
+    }
+
+    fn feature_parent() -> Value {
+        json!({"id": 50, "parent_id": 1, "key": "feature", "kind": "project",
+               "column": "Backlog", "paused": false, "reasons": []})
+    }
+
+    fn board_child(id: i64, parent: i64, kind: &str) -> Value {
+        json!({"id": id, "parent_id": parent, "kind": kind, "column": "Backlog", "reasons": []})
+    }
+
+    #[test]
+    fn feature_drain_only_claims_exact_native_children_and_discovers_new_work() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let mut stale = board_child(36, 9, "implementation");
+        stale["column"] = json!("InProgress"); // An expired lease has empty eligibility reasons.
+        let mut waiting = board_child(53, 50, "planning");
+        waiting["waiting"] = json!({"retry_at": i64::MAX, "reason": "backoff"});
+        let mut blocked = board_child(54, 50, "implementation");
+        blocked["column"] = json!("Blocked");
+        blocked["reasons"] = json!(["column is blocked"]);
+        let pending = start_marker(&home, 55)?;
+        let original_marker = fs::read(&pending)?;
+        let mut retry = board_child(59, 50, "specification");
+        retry["waiting"] = json!({"retry_at": 1, "reason": "expired backoff"});
+        let mut cards = vec![
+            stale,
+            feature_parent(),
+            board_child(51, 50, "planning"),
+            board_child(52, 51, "implementation"),
+            waiting,
+            blocked,
+            board_child(55, 50, "revision"),
+            board_child(56, 50, "verification"),
+            board_child(57, 50, "release"),
+            board_child(0, 50, "planning"),
+            board_child(58, 50, "planning"),
+        ];
+        let mut claimed = Vec::new();
+        let mut delivered = 0;
+        let mut invoked = 0;
+        drain_feature(
+            &home,
+            &repo,
+            &base,
+            50,
+            &mut |request| match request {
+                Request::Board => Ok(json!({"cards":cards,"truncated":0})),
+                Request::Agent(msg) => match msg["op"].as_str().unwrap() {
+                    "claim" => {
+                        let id = msg["card"].as_i64().expect("exact card required");
+                        claimed.push(id);
+                        let kind = match id {
+                            51 => "planning",
+                            58 => return Ok(Value::Null), // eligibility changed after the snapshot
+                            59 => "specification",
+                            _ => panic!("out-of-scope claim #{id}"),
+                        };
+                        let mut reply = claim(id, kind, json!([]));
+                        reply["card"]["parent_id"] = json!(50);
+                        Ok(reply)
+                    }
+                    "heartbeat" => Ok(json!({})),
+                    "deliver" => {
+                        delivered += 1;
+                        if delivered == 1 {
+                            // Like feature-plan delivery, this creates a new direct child.
+                            cards.push(retry.clone());
+                        }
+                        // Leave already attempted cards in the snapshot to exercise no-progress fencing.
+                        Ok(json!({}))
+                    }
+                    op => panic!("unexpected scoped operation {op}"),
+                },
+                _ => panic!("unexpected request"),
+            },
+            &mut || Ok(()),
+            &mut |_path, prompt, writable, _heartbeat| {
+                assert!(!writable);
+                assert!(!prompt.contains("private-token"));
+                invoked += 1;
+                Ok(r#"{"summary":"fixture","verdict":"delivered"}"#.into())
+            },
+        )?;
+        assert_eq!(claimed, [51, 58, 59]);
+        assert_eq!((delivered, invoked), (2, 2));
+        assert_eq!(fs::read(pending)?, original_marker);
+        assert!(!marker(&home, 51).exists());
+        assert!(!marker(&home, 59).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn feature_drain_rejects_invalid_scope_and_leaves_blocked_parent_untouched() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let mut blocked = feature_parent();
+        blocked["column"] = json!("Blocked");
+        for (parent, board, ok) in [
+            (
+                50,
+                json!({"cards": [feature_parent()], "truncated":1}),
+                false,
+            ),
+            (50, json!({"cards": [], "truncated":0}), false),
+            (
+                51,
+                json!({"cards": [board_child(51, 50, "planning")], "truncated":0}),
+                false,
+            ),
+            (0, Value::Null, false),
+            (
+                50,
+                json!({"cards": [blocked, board_child(51, 50, "planning")], "truncated":0}),
+                true,
+            ),
+        ] {
+            let result = drain_feature(
+                &home,
+                &repo,
+                &base,
+                parent,
+                &mut |request| {
+                    assert!(parent > 0 && matches!(request, Request::Board));
+                    Ok(board.clone())
+                },
+                &mut || panic!("provider readiness must not be checked"),
+                &mut |_, _, _, _| panic!("must not invoke"),
+            );
+            assert_eq!(result.is_ok(), ok);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn feature_drain_refuses_unexpected_claim_without_using_its_session() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let result = drain_feature(
+            &home,
+            &repo,
+            &base,
+            50,
+            &mut |request| match request {
+                Request::Board => Ok(
+                    json!({"cards":[feature_parent(), board_child(51, 50, "planning")], "truncated":0}),
+                ),
+                Request::Agent(msg) => {
+                    assert_eq!(msg["op"], "claim");
+                    assert_eq!(msg["card"], 51);
+                    Ok(claim(36, "implementation", json!([])))
+                }
+                _ => panic!("unexpected request"),
+            },
+            &mut || Ok(()),
+            &mut |_, _, _, _| panic!("must not invoke"),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected scoped claim")
+        );
+        assert!(!home.join("runner-pending").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn feature_drain_stops_after_execution_without_delivery() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        for (kind, blocked) in [("planning", false), ("implementation", true)] {
+            let mut requests = Vec::new();
+            drain_feature(
+                &home,
+                &repo,
+                &base,
+                50,
+                &mut |request| match request {
+                    Request::Board => Ok(
+                        json!({"cards":[feature_parent(), board_child(51, 50, kind), board_child(52, 50, "planning")], "truncated":0}),
+                    ),
+                    Request::Agent(msg) => {
+                        let op = msg["op"].as_str().unwrap();
+                        requests.push(msg.clone());
+                        match op {
+                            "claim" => {
+                                assert_eq!(msg["card"], 51);
+                                let mut reply = claim(51, kind, json!([]));
+                                reply["card"]["parent_id"] = json!(50);
+                                Ok(reply)
+                            }
+                            "heartbeat" | "release" => Ok(json!({})),
+                            _ => panic!("unexpected request"),
+                        }
+                    }
+                    _ => panic!("unexpected request"),
+                },
+                &mut || Ok(()),
+                &mut |_, _, _, _| bail!("fixture model failure"),
+            )?;
+            assert_eq!(requests.iter().filter(|r| r["op"] == "claim").count(), 1);
+            let last = requests.last().unwrap();
+            assert_eq!(last["op"], "release");
+            assert_eq!(last["blocked"] == true, blocked);
+            assert_eq!(marker(&home, 51).exists(), blocked);
+        }
+        Ok(())
     }
 
     #[test]
