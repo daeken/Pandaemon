@@ -34,6 +34,7 @@ struct RawDisclosure: View {
 
 struct HistoryView: View {
     let raw: String
+    let home: String?
     var body: some View {
         let data = JSONSnapshot(raw)
         let events = data.array("events")
@@ -45,7 +46,9 @@ struct HistoryView: View {
             if events.isEmpty && products.isEmpty && revisions.isEmpty && attempts.isEmpty { Text("No recorded history yet.").foregroundColor(.secondary) }
             if !events.isEmpty {
                 sectionTitle("Activity", count: events.count)
-                ForEach(Array(events.enumerated()).reversed(), id: \.offset) { _, event in EventRow(event: event) }
+                ForEach(Array(events.enumerated()).reversed(), id: \.offset) { _, event in
+                    EventRow(event: event, home: home)
+                }
             }
             if !products.isEmpty {
                 sectionTitle("Outputs", count: products.count)
@@ -89,6 +92,7 @@ struct HistoryView: View {
 
 struct EventRow: View {
     let event: [String: Any]
+    let home: String?
     var body: some View {
         let input = event["input"] as? [String: Any] ?? event
         let payload = JSONSnapshot.fields(input["payload"])
@@ -104,7 +108,11 @@ struct EventRow: View {
                 Text(JSONSnapshot.short(text)).font(.callout).textSelection(.enabled)
             }
             if let state = JSONSnapshot.string(payload["status"]) { Text("Status: \(state)").font(.caption).foregroundColor(.secondary) }
-            if let deployment = JSONSnapshot.string(payload["deployment"]) { Text("Deployment: \(deployment)").font(.caption) }
+            if let receipt = ReleaseReceipt(event: event) {
+                ReleaseReceiptView(receipt: receipt, home: home)
+            } else if let deployment = JSONSnapshot.string(payload["deployment"]) {
+                Text("Deployment: \(deployment)").font(.caption)
+            }
             if let eventID = JSONSnapshot.string(input["event_id"]) { Text(eventID).font(.caption2).foregroundColor(.secondary).textSelection(.enabled) }
         }
     }

@@ -56,7 +56,7 @@ struct CardDetail: View {
                             if store.detailLoading { ProgressView() }
                             else if store.history.hasPrefix("History unavailable:") { Text(store.history).foregroundColor(.secondary).textSelection(.enabled) }
                             else if store.history.isEmpty { Text("No history available.").foregroundColor(.secondary) }
-                            else { HistoryView(raw: store.history) }
+                            else { HistoryView(raw: store.history, home: store.releaseLogHome).id(card.id) }
                         } else {
                             Text("Ask this card about its work").font(.subheadline)
                             Text("Answers use local, published evidence from closed implementation work. No provider is called.")

@@ -23,6 +23,11 @@ struct CLI {
         executable = URL(fileURLWithPath: path)
     }
 
+    // Match the CLI's durable-home selection, independently of its executable path.
+    var durableHome: String? {
+        environment["PANDAEMON_HOME"] ?? environment["HOME"].map { $0 + "/Library/Application Support/Pandaemon" }
+    }
+
     func run(_ arguments: [String]) throws -> Data {
         guard executablePath.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw CLIError.unavailable("Pandaemon CLI is unavailable at \(executablePath). Install it or set PANDAEMON_CLI to its absolute path.")

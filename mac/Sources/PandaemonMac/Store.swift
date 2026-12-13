@@ -42,6 +42,7 @@ final class Store: ObservableObject {
 
     var tree: BoardTree { BoardTree(cards: cards) }
     var selected: Card? { tree.card(selectedID) }
+    var releaseLogHome: String? { cli.durableHome }
 
     func refresh() {
         guard !refreshing else { refreshPending = true; return }
