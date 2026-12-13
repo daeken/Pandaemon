@@ -212,10 +212,12 @@ fn capture_inner(
     Ok(())
 }
 
+#[path = "snapshot/recovery.rs"]
 mod recovery;
 pub(super) use recovery::{publish, restore};
 
 #[cfg(test)]
+#[path = "snapshot/storage_failure_tests.rs"]
 mod storage_failure_tests;
 
 #[cfg(test)]

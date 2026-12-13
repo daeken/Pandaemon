@@ -112,8 +112,15 @@ pub(crate) fn restore<Owner>(
         );
         &data
     };
-    check_entry(&old_state.join("writer.lock"), false)?;
+    ensure!(
+        check_entry(&old_state.join("writer.lock"), false)?.is_some(),
+        "ownership uncertain: original writer lock is missing"
+    );
     let _owner = confirm_quiescent(old_state)?;
+    if has_stage || has_damaged {
+        let restored = if has_stage { &stage } else { &data };
+        ensure!(covered(restored)?, "unexpected staged recovery contents");
+    }
     if !has_damaged {
         if !has_stage {
             let tmp = tempfile::tempdir_in(&work)?;

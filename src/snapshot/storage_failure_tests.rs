@@ -9,6 +9,7 @@ fn fixture(home: &Path) -> Connection {
     let data = home.join("data");
     fs::create_dir_all(data.join("transcripts/one")).unwrap();
     fs::create_dir(home.join("backups")).unwrap();
+    fs::File::create(data.join("writer.lock")).unwrap();
     fs::write(data.join(TRANSCRIPT), ORIGINAL).unwrap();
     let db = Connection::open(data.join("board.sqlite")).unwrap();
     db.execute_batch(

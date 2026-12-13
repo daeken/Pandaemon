@@ -13,4 +13,3 @@ if '--rehearse' not in sys.argv:
         with open('transcripts/1/transcript.jsonl', 'ab') as transcript:
             transcript.write(b'candidate fragment\n')
         sys.exit('injected migration failure after committing step 1')
-

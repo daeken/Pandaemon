@@ -18,6 +18,10 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(40);
 
+#[cfg(test)]
+#[path = "../tests/fixtures/transition_fault_hook.rs"]
+mod transition_fault_hook;
+
 #[derive(Clone, Copy)]
 pub struct Timing {
     pub readiness: Duration,
@@ -64,33 +68,43 @@ fn restore_starting_trial(home: &Path, j: &Journal, timeout: Duration) -> Result
         .pending()
         .filter(|r| r.outcome == Outcome::Pending)
         .context("no pending receipt for pre-admission restore")?;
-    snapshot::restore(home, &receipt.id, |owner| wait_for_writer(owner, timeout))
+    snapshot::restore(home, &receipt.id, |owner| {
+        wait_for_writer(owner, timeout).context("ownership uncertain")
+    })
 }
 
-fn reconcile(j: &mut Journal, restored: Option<Result<()>>) -> Option<(String, String)> {
-    let mut reason = format!("supervisor interrupted during {:?}", j.phase);
+fn reconcile(home: &Path, initial: &Journal, restored: Option<Result<()>>) -> Result<()> {
+    let mut reason = format!("supervisor interrupted during {:?}", initial.phase);
+    let mut refuse = false;
     if let Some(restored) = restored {
         match restored {
             Ok(()) => reason.push_str("; restored the pre-admission backup"),
             Err(error) => {
                 reason.push_str(&format!("; pre-admission restore refused: {error:#}"));
-                j.phase = Phase::Recovery;
-                j.last_error = Some(reason.clone());
+                refuse = true;
             }
         }
     }
-    let mut failure = None;
-    if let Some(receipt) = j.pending()
-        && receipt.outcome == Outcome::Pending
-    {
-        failure = Some((receipt.log.clone(), reason.clone()));
-        j.reject(reason, true);
+    // Log the result before publishing the final disposition, as for a normal
+    // trial failure. No process may launch in the middle of reconciliation.
+    if let Some(receipt) = initial.pending().filter(|r| r.outcome == Outcome::Pending) {
+        diagnose(home, &receipt.log, &reason);
+    } else if refuse {
+        diagnose(home, "logs/server.log", &reason);
     }
-    j.pid = None;
-    if j.phase != Phase::Recovery {
-        j.phase = Phase::Idle;
-    }
-    failure
+    change(home, |j| {
+        if j.pending().is_some_and(|r| r.outcome == Outcome::Pending) {
+            j.reject(reason.clone(), true);
+        }
+        j.pid = None;
+        if refuse {
+            j.phase = Phase::Recovery;
+            j.last_error = Some(reason);
+        } else if j.phase != Phase::Recovery {
+            j.phase = Phase::Idle;
+        }
+        Ok(())
+    })
 }
 
 pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
@@ -125,9 +139,7 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
         }
         None
     };
-    if let Some((log, reason)) = change(&home, |j| Ok(reconcile(j, restored)))? {
-        diagnose(&home, &log, &reason);
-    }
+    reconcile(&home, &initial, restored)?;
     let mut supervisor = Supervisor {
         home,
         timing,
@@ -220,6 +232,8 @@ impl Supervisor {
                     && Instant::now() >= end
                 {
                     server.check_exit()?;
+                    #[cfg(test)]
+                    transition_fault_hook::pause(&self.home, "before-promotion");
                     change(&self.home, |j| {
                         ensure!(j.phase == Phase::Trial, "not a live trial");
                         let id = j.pending.take().context("missing trial")?;
@@ -235,6 +249,8 @@ impl Supervisor {
                         j.crashes.clear();
                         Ok(())
                     })?;
+                    #[cfg(test)]
+                    transition_fault_hook::pause(&self.home, "after-promotion");
                     self.promote_after = None;
                     return Ok(());
                 }
@@ -446,6 +462,8 @@ impl Supervisor {
                 j.phase = Phase::Preparing;
                 Ok(())
             })?;
+            #[cfg(test)]
+            transition_fault_hook::pause(&self.home, "preparing");
             snapshot::publish(
                 &self.home.join("data"),
                 &self.home.join("backups"),
@@ -483,4 +501,5 @@ impl Supervisor {
 }
 
 #[cfg(test)]
+#[path = "supervisor/storage_tests.rs"]
 mod storage_tests;
