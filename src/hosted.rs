@@ -228,29 +228,47 @@ fn load(path: &Path, request: &HostedRequest<'_>) -> Result<Option<Journal>> {
     Ok(Some(journal))
 }
 
+struct JournalLock(fs::File);
+
+impl JournalLock {
+    fn acquire(request: &HostedRequest<'_>) -> Result<Self> {
+        let state_io = |_| HostedError::State;
+        fs::create_dir_all(request.state_dir).map_err(state_io)?;
+        let file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                request
+                    .state_dir
+                    .join(format!("{}.lock", request.integration_oid)),
+            )
+            .map_err(state_io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(HostedError::Busy),
+            Err(_) => Err(HostedError::State),
+        }
+    }
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        // On macOS a forked child can retain the open file description until
+        // exec, even with close-on-exec set. Unlock after the journal work
+        // is done but before closing our descriptor, rather than relying on
+        // the last reference to close.
+        let _ = self.0.unlock();
+    }
+}
+
 fn run(
     request: &HostedRequest<'_>,
     api: &mut impl Api,
     mut heartbeat: impl FnMut() -> anyhow::Result<()>,
 ) -> Result<HostedReceipt> {
     let path = journal_path(request)?;
-    let state_io = |_| HostedError::State;
-    fs::create_dir_all(request.state_dir).map_err(state_io)?;
-    let lock = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(
-            request
-                .state_dir
-                .join(format!("{}.lock", request.integration_oid)),
-        )
-        .map_err(state_io)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(HostedError::Busy),
-        Err(_) => return Err(HostedError::State),
-    }
+    let _lock = JournalLock::acquire(request)?;
     let now = api.now()?;
     let mut budget = Budget {
         until: Instant::now() + DEADLINE,
@@ -1389,6 +1407,94 @@ mod tests {
         assert_eq!(api.run_fetches, 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_run_releases_lock_while_fork_child_still_holds_fd() {
+        const FORK_TEST: &str = "PANDA_TEST_HOSTED_FORK_LOCK";
+        if env::var_os(FORK_TEST).is_none() {
+            // Isolate the fork from parallel tests so the parked child cannot
+            // retain other tests' file descriptors.
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hosted::tests::interrupted_run_releases_lock_while_fork_child_still_holds_fd",
+                ])
+                .env_clear()
+                .env(FORK_TEST, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated fork regression: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct ForkChild(libc::pid_t);
+
+        impl Drop for ForkChild {
+            fn drop(&mut self) {
+                // SAFETY: The positive PID is our unreaped child. Retry waitpid
+                // if the test process receives a signal while reaping it.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    while libc::waitpid(self.0, std::ptr::null_mut(), 0) == -1
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim {
+            uncertain: true,
+            invisible: true,
+            ..Default::default()
+        };
+        let mut beats = 0;
+        let mut child = None;
+        assert_eq!(
+            run(&request, &mut api, || {
+                beats += 1;
+                if beats == 1 {
+                    return Ok(());
+                }
+                assert_eq!(
+                    run(&request, &mut Sim::default(), || Ok(())),
+                    Err(HostedError::Busy)
+                );
+                // SAFETY: In the child, use only the async-signal-safe pause;
+                // do not run Rust code that could use locks held at fork.
+                let pid = unsafe {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        loop {
+                            libc::pause();
+                        }
+                    }
+                    pid
+                };
+                assert!(pid > 0, "fork failed: {}", std::io::Error::last_os_error());
+                child = Some(ForkChild(pid));
+                anyhow::bail!("interrupt after fork")
+            }),
+            Err(HostedError::Interrupted)
+        );
+        // The child has not exec'd or exited, so its inherited descriptor
+        // still refers to the original open file description.
+        let intent = journal(dir.path());
+        api.invisible = false;
+        let result = run(&request, &mut api, || Ok(()));
+        drop(child.unwrap());
+        let receipt = result.expect("resume with a fork child retaining the descriptor");
+        assert_eq!(receipt.correlation, intent.correlation);
+        assert_eq!(api.posts, 1);
+    }
+
     #[test]
     fn lock_contention_and_damaged_journal_are_not_dispatch_authority() {
         let dir = tempfile::tempdir().unwrap();
@@ -1399,6 +1505,7 @@ mod tests {
             run(&request(dir.path()), &mut api, || Ok(())),
             Err(HostedError::Busy)
         );
+        lock.unlock().unwrap();
         drop(lock);
         fs::write(dir.path().join(format!("{OID}.json")), b"corrupted").unwrap();
         assert_eq!(
