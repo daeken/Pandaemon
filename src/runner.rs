@@ -326,6 +326,20 @@ fn process_claim(
                 );
             }
         }
+        Err(_)
+            if matches!(
+                job.kind.as_str(),
+                "planning" | "specification" | "revision" | "review"
+            ) =>
+        {
+            // No writable project operation was allowed. Back off without
+            // promoting the request to a different or billable provider.
+            let reason = "Read-only model work unavailable or returned an invalid answer";
+            if send(json!({"op":"release","session":session,"reason":reason})).is_ok() {
+                clear_marker(&pending)?;
+            }
+            eprintln!("{reason}; retry scheduled");
+        }
         Err(_) => {
             eprintln!("worker execution requires reconciliation");
             let _ = send(
@@ -345,6 +359,7 @@ pub fn run(
     codex: &Path,
     once: bool,
     marten: Option<&Path>,
+    self_deploy: bool,
 ) -> Result<()> {
     ensure!(
         home.is_dir() && repo.is_dir(),
@@ -418,6 +433,32 @@ pub fn run(
                 }
             }
             Ok(_) => {
+                if active == 0 && self_deploy {
+                    let board = local::board(home, Request::Board)?;
+                    ensure!(
+                        board["truncated"] == 0,
+                        "incomplete board; cannot establish release readiness"
+                    );
+                    for card in board["cards"].as_array().context("missing cards")? {
+                        if card["kind"] == "release"
+                            && card["key"] == "release"
+                            && card["reasons"] == json!([])
+                            && card["waiting"].is_null()
+                        {
+                            let receipt = crate::self_deploy::verified(
+                                home,
+                                repo,
+                                card["id"].as_i64().context("missing release card")?,
+                                true,
+                            )?;
+                            ensure!(
+                                receipt.outcome == crate::releases::Outcome::Confirmed,
+                                "deployment failed; inspect {}",
+                                receipt.log
+                            );
+                        }
+                    }
+                }
                 if active == 0 && once {
                     return Ok(());
                 }

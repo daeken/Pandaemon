@@ -157,6 +157,9 @@ enum Action {
     },
     /// Run the local Codex worker loop.
     Run {
+        /// Submit a verified release through the local supervisor when all active work drains.
+        #[arg(long)]
+        self_deploy: bool,
         /// Use the current Marten OpenAI subscription token for text-only jobs.
         #[arg(long)]
         marten_text: bool,
@@ -478,6 +481,7 @@ fn main() -> Result<()> {
             )?
         }
         Action::Run {
+            self_deploy,
             marten_text,
             repo,
             base,
@@ -496,8 +500,25 @@ fn main() -> Result<()> {
                         PathBuf::from("codex")
                     }
                 });
+            let codex = if codex.components().count() == 1 {
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .map(|p| p.join(&codex))
+                    .find(|p| p.is_file())
+                    .context("provide an absolute --codex executable")?
+            } else {
+                codex
+            };
+            let codex = codex.canonicalize().context("resolve Codex executable")?;
             let secrets = marten_text.then(pandaemon::marten_secrets).transpose()?;
-            pandaemon::runner::run(&home, &repo, &base, &codex, once, secrets.as_deref())?;
+            pandaemon::runner::run(
+                &home,
+                &repo,
+                &base,
+                &codex,
+                once,
+                secrets.as_deref(),
+                self_deploy,
+            )?;
             return Ok(());
         }
     };

@@ -529,3 +529,86 @@ fn unrecoverable_writer_lock_does_not_blame_either_release() {
     thread::sleep(Duration::from_millis(700));
     assert_eq!(h.status()["generation"], generation);
 }
+
+#[test]
+fn unattended_worker_drains_bootstrap_graph_through_verified_git_revision() {
+    let h = Harness::new(250);
+    h.confirmed(&h.server, "initial");
+    let repo = h.home().join("project");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-qm",
+        "Base",
+        "--allow-empty",
+    ]);
+    let old = git(&["rev-parse", "HEAD"]);
+    let python = Command::new("which").arg("python3").output().unwrap();
+    let codex = h.home().join("fixture-cli");
+    let script = include_str!("fixtures/codex_stub.py").replace(
+        "#!PYTHON",
+        &format!("#!{}", String::from_utf8(python.stdout).unwrap().trim()),
+    );
+    fs::write(&codex, script).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    h.ok(&["bootstrap"]);
+    let result = h.cmd(&[
+        "run",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--codex",
+        codex.to_str().unwrap(),
+        "--once",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let board = h.ok(&["board"]);
+    let cards = board["cards"].as_array().unwrap();
+    let by_key = |key: &str| cards.iter().find(|c| c["key"] == key).unwrap();
+    for key in [
+        "plan",
+        "definition",
+        "challenge",
+        "revision",
+        "approval",
+        "implement",
+        "integrate",
+        "verify",
+    ] {
+        assert_eq!(by_key(key)["column"], "Done", "{board}");
+    }
+    assert_eq!(by_key("release")["column"], "Backlog");
+    assert_eq!(by_key("release")["reasons"], serde_json::json!([]));
+    let result = h.ok(&["history", &by_key("verify")["id"].to_string()]);
+    let checked: Value =
+        serde_json::from_str(result["products"][0]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(checked["verdict"], "passed");
+    let sha = checked["commit"].as_str().unwrap();
+    assert_ne!(sha, old);
+    assert_eq!(git(&["show", &format!("{sha}:feature.txt")]), "implemented");
+    assert_eq!(git(&["rev-parse", "HEAD"]), old);
+    assert!(!repo.join("feature.txt").exists());
+}

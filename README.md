@@ -1,2 +1,86 @@
 # Pandaemon
-A Kanban-driven development agent harness.
+
+Pandaemon is a local agent harness built around nested boards. A worker claims a card, receives its exact inputs and skill, and publishes a revision other cards can consume. The first project is Pandaemon itself. [SPEC.md](SPEC.md) describes the full design and handover criteria.
+
+## Start a development board
+
+Use macOS, Rust with Cargo, Git, Python 3 for process tests, and Xcode for the SwiftUI client. Start from this checkout.
+
+```sh
+./scripts/dev.sh start
+./scripts/dev.sh board
+./scripts/dev.sh app
+```
+
+The first start builds the binaries, starts a background supervisor and stages the first server. Repeating it reconnects to the same board. The development home defaults to `.pandaemon/host`. It is ignored by Git and contains the actual database, transcripts, workspaces, operation records, logs, retained builds and recovery journal. Preserve it across builds. A normal installation uses the [per-user installer](scripts/README.md) and a separate durable home outside the checkout. The app can quit without stopping the service.
+
+The development wrapper forwards other commands to the local `panda` executable. The following commands work without a model. Replace the example IDs with the ones on your board.
+
+```sh
+./scripts/dev.sh status
+./scripts/dev.sh history 3
+./scripts/dev.sh ask 3 --message 'Which definition was reviewed?'
+./scripts/dev.sh add 1 --title 'An optional improvement' --column ideas --actor Sera
+./scripts/dev.sh update 2 --revision 1 --pause paused --actor Sera
+```
+
+Questions start a separate evidence thread. The current client retrieves linked source material and verification records. It does not yet run a full conversational agent. A missed question remains available in the card's history.
+
+## Work the first project
+
+`panda bootstrap` is idempotent. It creates a feature, a planning assignment and seven optional Ideas. Delivering the plan creates the specification, revision request, new definition, approval, implementation, integration, verification and release cards. The starter graph exercises completed-child counts. Implementation waits for the revised definition and an independent affirmative review. A failed verification cannot enable release. The initial graph is a fixture for exercising the whole pipeline. On a checkout that already contains the feature, choose a fresh assignment for further development.
+
+Only use trusted local projects and a private home. Project scripts have the local user's authority. Worker session credentials and private directories do not isolate hostile shell code or different processes running under the same user.
+
+### Autonomous worker
+
+Point the worker at a Git repository containing the intended base commit. Uncommitted checkout edits are absent from newly allocated worktrees. The development run on this Mac uses a separate local repository under `.pandaemon/source` to leave the original branch untouched. On a fresh clone use the committed repository path instead.
+
+```sh
+./scripts/dev.sh providers
+./scripts/dev.sh run --repo "$PWD/.pandaemon/source" --marten-text --once
+```
+
+Omit `--once` to keep polling. The worker can dispatch independent eligible cards concurrently. Pauses are checked at claim and heartbeat boundaries. The runner is a separate process from the server and must be running for autonomous dispatch. Review waiting reasons and retained work before clearing any interrupted operation. A worker with an ambiguous execution marker stops for reconciliation.
+
+The default route runs the Codex CLI with a ChatGPT login and Terra at xhigh effort. Specify `--codex /absolute/path/to/codex` if needed. `--marten-text` uses the current OpenAI subscription access token in Marten for planning, specification, revision and review. Coding, integration and verification still use the signed-in Codex CLI and isolated worktrees. The adapter never rotates Marten's refresh token. If the access token expires, the direct route waits for renewed credentials. A local readiness check does not prove network access or provider acceptance.
+
+`panda providers` reads only local readiness from `$MARTEN_HOME/secrets` or `~/.marten/secrets`. `panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings and honors Marten's enabled setting. DeepSeek and Jev require explicit requests and can incur charges. Supply only permitted material. Credentials never belong in card text, prompts, scripts, logs or deliverables.
+
+### External workers
+
+The same board can be worked from an existing agent session without handing it provider keys. A trusted operator can claim one assignment, keep its opaque ticket outside the worktree, and send the returned public JSON to that worker.
+
+```sh
+private=$(mktemp -d)
+./scripts/dev.sh next --worker terra-local --ticket "$private/session"
+./scripts/dev.sh tools --ticket "$private/session"
+./scripts/dev.sh call assignment --ticket "$private/session"
+./scripts/dev.sh heartbeat --ticket "$private/session"
+```
+
+A null claim means no eligible work. Tickets expire after ten minutes without renewal. `workspace --ticket FILE --repo PATH` opens or recovers the card's worktree. Its `bash --operation ID` subcommand reads trusted Bash from stdin. The nested `panda call card` command resolves identity from the session. A repeated operation ID returns its saved result or an explicit reconciliation error. `commit --message TEXT` retains an implementation revision. `integrate` cherry-picks the precise implementation input on the separate integration card.
+
+Deliver with `panda deliver --ticket FILE --file RESULT.json`. The result includes a nonempty `summary` string and a `verdict` such as `delivered`, `changes_requested`, `approved`, `passed` or `failed` as the assignment requires. Include the full `commit` hash for code, integration and verification. Use `panda release --ticket FILE --reason TEXT` to return an unfinished assignment or add `--blocked` if it needs intervention. Delete local tickets when done.
+
+## Release and recovery
+
+`panda ship --repo PATH --card ID --wait` builds from a clean worktree at the exact integration revision consumed by a passing verification. To opt into this step in the worker loop, add `--self-deploy` to `panda run`. The lower-level `panda deploy EXECUTABLE --source REV --id ID [--card ID] [--sha256 HASH]` stages a trusted build. It returns a durable receipt. Reusing the ID returns the same record. A quarantined digest requires an explicit `--retry` and a new ID.
+
+`panda status` reads the local journal even when the API is down. A live supervisor rehearses on a disposable state copy, tests the preceding binary against it, drains, captures a SQLite backup, starts a fenced generation and watches scheduler progress before promotion. Defaults are 30 seconds for startup, five minutes of live trial and five seconds between probes. An interrupted trial is rejected at restart. After admission, recovery reopens current state to preserve acknowledged edits. `panda rollback --id ID` requests the retained compatible release through the same path.
+
+An uncertain writer lock stops dispatch. Inspect the recovery journal and logs before deciding how to repair ownership. Never delete a lock to force a second writer. Retention and cleanup of old backups, workspace refs and logs are manual in this build.
+
+## Verification and boundaries
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+swift test --package-path mac
+./scripts/tests/installer-test.sh
+```
+
+The process suite injects failed builds, stale scheduler responses, interrupted trials, unavailable backups, locked writers and crash loops. It also drives a model-free worker through a real Git integration using a synthetic CLI. Installer tests use a temporary home, real plist validation and a simulated launch controller.
+
+This is a local development build. Its private file-based CLI transport, synthetic health job and trusted-shell boundary are interim implementations. Rehearsals clear the environment and use disposable paths, but do not OS-sandbox an adversarial binary. Do not deploy incompatible migrations. The authenticated HTTP service, remote workers, independent decision inbox, advanced context recovery, iOS and the remaining features in the spec are still open.
