@@ -1,6 +1,7 @@
 //! Attempt-scoped local dispatch. A session is a bearer capability returned to
 //! the worker once. Only its digest is stored. No caller-supplied card, worker,
 //! model or generation participates in authorization after the claim.
+pub mod answers;
 mod feature;
 mod plan;
 pub mod recovery;

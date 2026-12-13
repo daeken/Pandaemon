@@ -97,7 +97,12 @@ struct EventRow: View {
         let text = JSONSnapshot.string(payload["question"]) ?? JSONSnapshot.string(payload["answer"]) ?? JSONSnapshot.string(payload["summary"]) ?? JSONSnapshot.string(payload["text"]) ?? JSONSnapshot.string(payload["message"])
         VStack(alignment: .leading, spacing: 3) {
             Text("\(kind.replacingOccurrences(of: "_", with: " ").capitalized) · \(actor)").font(.callout.bold())
-            if let text { Text(JSONSnapshot.short(text)).font(.callout).textSelection(.enabled) }
+            if JSONSnapshot.string(input["conversation_id"])?.hasPrefix("fork:") == true,
+               payload["answer"] is String {
+                DisclosureGroup("Recorded answer") { AnswerPayloadView(payload: payload) }
+            } else if let text {
+                Text(JSONSnapshot.short(text)).font(.callout).textSelection(.enabled)
+            }
             if let state = JSONSnapshot.string(payload["status"]) { Text("Status: \(state)").font(.caption).foregroundColor(.secondary) }
             if let deployment = JSONSnapshot.string(payload["deployment"]) { Text("Deployment: \(deployment)").font(.caption) }
             if let eventID = JSONSnapshot.string(input["event_id"]) { Text(eventID).font(.caption2).foregroundColor(.secondary).textSelection(.enabled) }
@@ -124,14 +129,18 @@ struct AnswerView: View {
     var body: some View {
         let data = JSONSnapshot(raw)
         let answer = JSONSnapshot.fields(data.object["answer"])
+        let question = JSONSnapshot.fields(JSONSnapshot.fields(data.object["question"])["payload"])
         let payload = JSONSnapshot.fields(answer["payload"])
         VStack(alignment: .leading, spacing: 8) {
-            Text(JSONSnapshot.string(payload["answer"]) ?? JSONSnapshot.string(data.object["answer"]) ?? "Answer recorded.").textSelection(.enabled)
-            if let state = JSONSnapshot.string(payload["status"]) { Text("Status: \(state)").font(.caption).foregroundColor(.secondary) }
-            if let id = JSONSnapshot.string(answer["event_id"]) { Text("Event: \(id)").font(.caption).foregroundColor(.secondary).textSelection(.enabled) }
-            if let evidence = payload["evidence"], JSONSerialization.isValidJSONObject(evidence), let bytes = try? JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys]), let text = String(data: bytes, encoding: .utf8) {
-                DisclosureGroup("Recorded evidence") { HistoryView(raw: text) }
+            if let text = JSONSnapshot.string(question["question"]) {
+                Text(text).font(.subheadline.bold()).textSelection(.enabled)
             }
+            if let legacyAnswer = JSONSnapshot.string(data.object["answer"]) {
+                Text(legacyAnswer).textSelection(.enabled)
+            } else {
+                AnswerPayloadView(payload: payload)
+            }
+            if let id = JSONSnapshot.string(answer["event_id"]) { Text("Event: \(id)").font(.caption).foregroundColor(.secondary).textSelection(.enabled) }
             RawDisclosure(raw: raw)
         }
     }

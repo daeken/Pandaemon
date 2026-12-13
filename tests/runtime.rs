@@ -333,6 +333,18 @@ fn adverse_review_and_failed_verification_do_not_unlock_downstream_work() {
         json!({"summary":"Failed tests", "verdict":"failed", "commit":COMMIT}),
     );
     assert_eq!(failed["name"], "failed-verification");
+    let reply = ask(&mut s, ids[4], "Did the integrated revision pass?");
+    let payload = &reply["answer"]["payload"];
+    assert!(
+        payload["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Verification failed")
+    );
+    cited(
+        &payload["trace"]["verifications"][0]["verification"],
+        &failed,
+    );
     assert!(s.claim(ids[7]).is_null());
 }
 
@@ -544,4 +556,232 @@ fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
     let steps = created(&yes);
     assert_eq!(steps.len(), 3);
     assert_inputs(&s.claim(steps[0]), &[&spec, &yes]);
+}
+
+fn ask(s: &mut Server, id: i64, message: &str) -> Value {
+    s.value(Request::Ask {
+        id,
+        message: message.into(),
+    })
+}
+
+fn cited(citation: &Value, product: &Value) {
+    assert_eq!(citation["card_id"], product["card_id"]);
+    assert_eq!(citation["product_id"], product["id"]);
+    assert_eq!(citation["revision"], product["revision"]);
+    assert_eq!(citation["inputs"], product["inputs"]);
+    assert_eq!(
+        citation["result"],
+        serde_json::from_str::<Value>(product["payload"].as_str().unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn closed_card_ask_uses_pinned_review_and_exact_downstream_check() {
+    let mut s = Server::new();
+    let (plan, ids) = planned(&mut s);
+    let draft = deliver_simple(
+        &mut s,
+        ids[0],
+        &[&plan],
+        json!({"summary":"Unapproved draft: count all descendants"}),
+    );
+    let rejection = deliver_simple(
+        &mut s,
+        ids[1],
+        &[&draft],
+        json!({"summary":"Correct the treatment of Ideas and grandchildren", "verdict":"changes_requested"}),
+    );
+    let rule = "Only direct non-Ideas children enter the denominator. Done children count as complete even with an adverse review; grandchildren never count.";
+    let spec = deliver_simple(
+        &mut s,
+        ids[2],
+        &[&draft, &rejection],
+        json!({"summary":rule, "criteria":["Done adverse review: 1 of 1", "Ideas grandchild: excluded"]}),
+    );
+    let review = deliver_simple(
+        &mut s,
+        ids[3],
+        &[&spec, &rejection],
+        json!({"summary":"Approved after checking the truth table", "verdict":"approved"}),
+    );
+    let question = "Why did descendant #123 count?";
+    let open = ask(&mut s, ids[4], question);
+    assert_eq!(open["answer"]["payload"]["status"], "pending");
+    let implementation = deliver_simple(
+        &mut s,
+        ids[4],
+        &[&spec, &review],
+        json!({"summary":"Compute progress from direct children", "commit":COMMIT}),
+    );
+    let incomplete = ask(&mut s, ids[4], question);
+    assert!(
+        incomplete["answer"]["payload"]["answer"]
+            .as_str()
+            .unwrap()
+            .contains("No exact downstream verification")
+    );
+    // Use a different commit for the integrated build; checking the implementation
+    // SHA alone does not demonstrate what was checked downstream.
+    let integration = deliver_simple(
+        &mut s,
+        ids[5],
+        &[&implementation, &review],
+        json!({"summary":"Combined with the designated base", "commit":WRONG_COMMIT}),
+    );
+    let verification = deliver_simple(
+        &mut s,
+        ids[6],
+        &[&integration, &spec, &review],
+        json!({
+            "summary":"Direct-child and adverse verdict fixtures passed on the combined build.",
+            "verdict":"passed", "commit":WRONG_COMMIT,
+            "evidence":{"command":"cargo test --workspace", "report":"local fixture details\n".repeat(2300)}
+        }),
+    );
+    let release = s.claim(ids[7]);
+    let token = session(&release);
+    assert!(
+        s.error(Request::Agent(
+            json!({"op":"call_tool","session":token,"name":"ask","card":ids[4]})
+        ))
+        .contains("unavailable to this session")
+    );
+
+    // Publish a successor on the very same definition card *after* the reviewed
+    // implementation and check closed. Using today's output binding is wrong.
+    let old = s.card(ids[2]);
+    s.value(Request::Update {
+        id: ids[2],
+        expected_revision: old["revision"].as_i64().unwrap(),
+        title: None,
+        pause: None,
+        column: Some("backlog".into()),
+        actor: "Sera".into(),
+    });
+    let successor = deliver_simple(
+        &mut s,
+        ids[2],
+        &[&draft, &rejection],
+        json!({"summary":"Later unreviewed replacement"}),
+    );
+    assert_ne!(spec["id"], successor["id"]);
+    assert!(successor["revision"].as_i64() > spec["revision"].as_i64());
+
+    // A different feature has a valid verification and the same combined SHA.
+    let other =
+        s.agent(json!({"op":"feature","id":"unrelated","title":"Unrelated work","actor":"Sera"}));
+    let plan = deliver_simple(
+        &mut s,
+        other["planning"].as_i64().unwrap(),
+        &[],
+        json!({"summary":"Other plan"}),
+    );
+    let steps = created(&plan);
+    let other_spec = deliver_simple(
+        &mut s,
+        steps[0],
+        &[&plan],
+        json!({"summary":"Other definition"}),
+    );
+    let other_review = deliver_simple(
+        &mut s,
+        steps[1],
+        &[&other_spec],
+        json!({"summary":"Other approval","verdict":"approved"}),
+    );
+    let steps = created(&other_review);
+    let other_impl = deliver_simple(
+        &mut s,
+        steps[0],
+        &[&other_spec, &other_review],
+        json!({"summary":"Other implementation","commit":COMMIT}),
+    );
+    let other_build = deliver_simple(
+        &mut s,
+        steps[1],
+        &[&other_impl, &other_review],
+        json!({"summary":"Other integration","commit":WRONG_COMMIT}),
+    );
+    deliver_simple(
+        &mut s,
+        steps[2],
+        &[&other_build, &other_spec, &other_review],
+        json!({"summary":"Unrelated verification","commit":WRONG_COMMIT,"verdict":"passed"}),
+    );
+
+    let before = s.value(Request::History { id: ids[4] });
+    let reply = ask(&mut s, ids[4], question);
+    let payload = &reply["answer"]["payload"];
+    let trace = &payload["trace"];
+    let body = payload["answer"].as_str().unwrap();
+    assert!(body.contains(rule) && body.contains(WRONG_COMMIT));
+    assert!(body.contains("cannot establish why a particular descendant counted"));
+    assert_eq!(trace["reviewed_definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["verifications"].as_array().unwrap().len(), 1);
+    cited(&trace["implementation"], &implementation);
+    cited(&trace["reviewed_definitions"][0]["definition"], &spec);
+    cited(&trace["reviewed_definitions"][0]["review"], &review);
+    cited(&trace["verifications"][0]["integration"], &integration);
+    cited(&trace["verifications"][0]["verification"], &verification);
+    let encoded = reply.to_string();
+    for unpublished in [
+        token,
+        "Later unreviewed replacement",
+        "Unapproved draft",
+        "Unrelated verification",
+        "runtime_sessions",
+        "eligibility",
+    ] {
+        assert!(
+            !encoded.contains(unpublished),
+            "unexpected scope: {unpublished}"
+        );
+    }
+    let execution = |history: &Value| {
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["conversation_id"] == "execution")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let after = s.value(Request::History { id: ids[4] });
+    assert_eq!(execution(&before), execution(&after));
+    assert_eq!(after["attempts"], before["attempts"]);
+    assert_eq!(
+        reply["question"]["parent_event_id"],
+        execution(&before).last().unwrap()["event_id"]
+    );
+    assert_eq!(
+        reply["answer"]["parent_event_id"],
+        reply["question"]["event_id"]
+    );
+
+    // The snapshot and its IDs survive restart. Large histories do not get
+    // copied recursively into new answers, and History keeps the latest fork.
+    s.restart();
+    let history = s.value(Request::History { id: ids[4] });
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .contains(&reply["answer"])
+    );
+    let mut last = reply.clone();
+    for n in 0..12 {
+        last = ask(&mut s, ids[4], &format!("{question} (followup {n})"));
+        assert_eq!(last["answer"]["payload"], *payload);
+        assert!(last.to_string().len() < 300_000);
+    }
+    let history = s.value(Request::History { id: ids[4] });
+    assert!(history["truncated"]["events"].as_u64().unwrap() > 0);
+    assert!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .contains(&last["answer"])
+    );
+    assert!(history.to_string().len() < 385_000);
 }
