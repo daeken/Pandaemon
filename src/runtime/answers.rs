@@ -1,5 +1,6 @@
 //! Local closed-card answers. Only published work products are evidence;
 //! transcripts, attempt context, provider configuration, and worktrees are not.
+use super::case_evidence;
 use anyhow::{Result, ensure};
 use panda_board::{Board, Column, Input, Product};
 use serde_json::{Value, json};
@@ -63,7 +64,7 @@ fn source(citation: &Value) -> String {
     )
 }
 
-fn full_commit(value: &Value) -> Option<&str> {
+pub(super) fn full_commit(value: &Value) -> Option<&str> {
     value
         .as_str()
         .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -130,6 +131,7 @@ pub fn explain(board: &Board, id: i64) -> Result<Value> {
     // The check needs a named integration input that consumed this implementation
     // and the exact commit that input published. Merely sharing a commit, feature,
     // or transitive dependency is not enough.
+    let mut historic = Vec::new();
     for link in board.consumers(&address(implementation), false)? {
         let integration = exact(board, &link)?;
         if integration.kind != "integration" || integration.name != "integrated-revision" {
@@ -144,7 +146,7 @@ pub fn explain(board: &Board, id: i64) -> Result<Value> {
             if verification.kind != "verification" {
                 continue;
             }
-            let checked = citation(&verification);
+            let mut checked = citation(&verification);
             let result = &checked["result"];
             if result["commit"] != commit
                 || !matches!(
@@ -155,11 +157,69 @@ pub fn explain(board: &Board, id: i64) -> Result<Value> {
             {
                 continue;
             }
+            let cases = result.get(case_evidence::CASES).and_then(|cases| {
+                let (subject, cases) =
+                    case_evidence::validated(board, &verification.inputs, result, cases).ok()?;
+                (subject == implementation.id).then_some(cases)
+            });
+            // Do not pass through the reserved field as arbitrary JSON. Only
+            // validated cases with retained citations may appear in the trace.
+            checked["result"]
+                .as_object_mut()
+                .unwrap()
+                .remove(case_evidence::CASES);
+            let index = trace["verifications"].as_array().unwrap().len();
             add_path(
                 &mut trace,
                 "verifications",
                 json!({"integration":integrated,"verification":checked}),
             )?;
+            if let Some(cases) = cases
+                && index < trace["verifications"].as_array().unwrap().len()
+            {
+                historic.push((index, cases));
+            }
+        }
+    }
+
+    // Keep existing citation paths ahead of optional case detail in the budget.
+    let mut case_prose = std::collections::HashMap::new();
+    for (index, cases) in historic {
+        let mut all_rules_cited = true;
+        for case in &cases {
+            let (definition, review) = case.rule_addresses();
+            all_rules_cited &= trace["reviewed_definitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| {
+                    path["definition"]["product_id"] == definition.product_id
+                        && path["definition"]["revision"] == definition.revision
+                        && path["review"]["product_id"] == review.product_id
+                        && path["review"]["revision"] == review.revision
+                });
+        }
+        if !all_rules_cited {
+            continue;
+        }
+        let key = "historical_count_evidence";
+        trace["verifications"][index][key] = json!({
+            "version": 1, "provenance": "verifier_attested", "cases": cases,
+        });
+        if serde_json::to_vec(&trace)?.len() <= MAX_TRACE_BYTES {
+            case_prose.insert(
+                index,
+                cases
+                    .iter()
+                    .map(case_evidence::Case::explanation)
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            trace["verifications"][index]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            trace["truncated"] = json!(true);
         }
     }
 
@@ -184,7 +244,7 @@ pub fn explain(board: &Board, id: i64) -> Result<Value> {
         summary(implementation)
     ));
     let checks = trace["verifications"].as_array().unwrap();
-    for path in checks {
+    for (index, path) in checks.iter().enumerate() {
         let check = &path["verification"];
         sections.push(format!(
             "Verification {} on integrated commit {} ({}; integration {}):\n{}",
@@ -194,6 +254,9 @@ pub fn explain(board: &Board, id: i64) -> Result<Value> {
             source(&path["integration"]),
             summary(check)
         ));
+        if let Some(prose) = case_prose.get(&index) {
+            sections.extend(prose.iter().cloned());
+        }
     }
     if checks.is_empty() {
         sections.push("No exact downstream verification is available in this answer.".into());
