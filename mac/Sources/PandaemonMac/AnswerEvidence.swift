@@ -43,6 +43,9 @@ struct AnswerPayloadView: View {
                 ForEach(Array(verified.enumerated()), id: \.offset) { _, path in
                     citation("Integration that consumed this implementation", path["integration"])
                     citation("Verification of that integration", path["verification"])
+                    if let evidence = HistoricalCountEvidence(trace: trace, verificationPath: path) {
+                        historicalCounts(evidence)
+                    }
                 }
             } else if let evidence = prettyJSON(payload["evidence"]) {
                 DisclosureGroup("Recorded evidence (older format)") {
@@ -55,13 +58,38 @@ struct AnswerPayloadView: View {
 
     @ViewBuilder private func citation(_ role: String, _ value: Any?) -> some View {
         if let citation = EvidenceCitation(value) {
-            Button { source = citation } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label(role, systemImage: "arrow.up.right.square")
-                    BoardDisplayText(citation.address, style: .caption1, color: .secondaryLabelColor)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.link).accessibilityLabel(Text(verbatim: "\(role), \(citation.address)"))
+            citationButton(role, citation)
+        }
+    }
+
+    private func citationButton(_ role: String, _ citation: EvidenceCitation) -> some View {
+        Button { source = citation } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(role, systemImage: "arrow.up.right.square")
+                BoardDisplayText(citation.address, style: .caption1, color: .secondaryLabelColor)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.link).accessibilityLabel(Text(verbatim: "\(role), \(citation.address)"))
+    }
+
+    private func historicalCounts(_ evidence: HistoricalCountEvidence) -> some View {
+        GroupBox("Historical count evidence · verifier-attested fixture") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("These observations are from the fixture for this cited verification. Fixture IDs do not identify live board cards.")
+                    .font(.caption).foregroundColor(.secondary)
+                ForEach(Array(evidence.cases.enumerated()), id: \.offset) { _, item in
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title).font(.subheadline.bold())
+                        BoardDisplayText(item.fixturePath, selectable: true)
+                        BoardDisplayText(item.subjectColumn)
+                        BoardDisplayText(item.expectedText)
+                        BoardDisplayText(item.observedText)
+                        citationButton("Rule’s reviewed definition", item.definition)
+                        citationButton("Approval of this definition revision", item.review)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
