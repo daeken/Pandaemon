@@ -18,11 +18,14 @@ final class Store: ObservableObject {
     private let cli = CLI()
     private let loadBoard: () throws -> Board
     private let runMutation: ([String]) throws -> Data
+    private let boardQueue: DispatchQueue
 
-    init(loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil) {
+    init(loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil,
+         boardQueue: DispatchQueue = .global(qos: .userInitiated)) {
         let cli = CLI()
         self.loadBoard = loadBoard ?? { try cli.board() }
         self.runMutation = runMutation ?? { try cli.run($0) }
+        self.boardQueue = boardQueue
     }
 
     private func apply(_ board: Board) {
@@ -32,6 +35,8 @@ final class Store: ObservableObject {
     }
 
     private var detailGeneration = 0
+    // Shared by normal refreshes and mutation results (including recovery loads).
+    private var boardGeneration = 0
     private var refreshing = false
     private var refreshPending = false
 
@@ -40,21 +45,27 @@ final class Store: ObservableObject {
 
     func refresh() {
         guard !refreshing else { refreshPending = true; return }
+        // Pending ticks don't supersede anything until the next load actually starts.
+        boardGeneration += 1
+        let generation = boardGeneration
         refreshing = true
         loading = cards.isEmpty
         let loadBoard = loadBoard
-        DispatchQueue.global(qos: .userInitiated).async {
+        boardQueue.async {
             let result = Result { try loadBoard() }
             DispatchQueue.main.async {
                 self.refreshing = false
                 self.loading = false
-                switch result {
-                case .success(let board):
-                    self.apply(board)
-                    self.error = nil
-                    if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
-                case .failure(let error): self.error = error.localizedDescription
+                if self.boardGeneration == generation {
+                    switch result {
+                    case .success(let board):
+                        self.apply(board)
+                        self.error = nil
+                        if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
+                    case .failure(let error): self.error = error.localizedDescription
+                    }
                 }
+                // Even a stale completion must let the pending refresh run.
                 if self.refreshPending {
                     self.refreshPending = false
                     self.refresh()
@@ -88,6 +99,8 @@ final class Store: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try runMutation(args) }
             DispatchQueue.main.async {
+                // Supersede pre-mutation loads even if the follow-up refresh must wait.
+                self.boardGeneration += 1
                 self.busy = false
                 switch result {
                 case .success: self.error = nil; after?(); self.refresh(); if let id = self.selectedID { self.loadHistory(id) }
@@ -99,9 +112,14 @@ final class Store: ObservableObject {
 
     // Refresh stale revision data without immediately hiding the operation error.
     private func refreshAfterError() {
+        let generation = boardGeneration
         let loadBoard = loadBoard
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let board = try? loadBoard() { DispatchQueue.main.async { self.apply(board) } }
+        boardQueue.async {
+            guard let board = try? loadBoard() else { return }
+            DispatchQueue.main.async {
+                guard self.boardGeneration == generation else { return }
+                self.apply(board)
+            }
         }
     }
 
