@@ -2,6 +2,7 @@
 """A model-free fixture that drives the real local worker and Git flow."""
 import json
 import pathlib
+import subprocess
 import sys
 import time
 
@@ -45,6 +46,14 @@ elif key in ("integrate", "verify"):
     if key == "verify":
         verdict = "passed"
 result = {"summary": "Local automation fixture " + key, "verdict": verdict}
+if (pathlib.Path(__file__).parent / "release-rehearsal").is_file():
+    if key == "revision":
+        result["summary"] = "Count direct non-Ideas children in the denominator; Done children count as completed."
+    elif key == "verify":
+        [integrated] = [p for p in work["inputs"] if p["name"] == "integrated-revision"]
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        assert sha == json.loads(integrated["payload"])["commit"]
+        result["summary"] = "Checked git rev-parse HEAD against the integration input and read the committed fixture note."
 if work["job"].get("feature"):
     if key == "feature-plan":
         result["acceptance_checks"] = ["Read the committed note and assert the expected content"]
