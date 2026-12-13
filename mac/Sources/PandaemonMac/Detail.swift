@@ -23,6 +23,7 @@ struct CardDetail: View {
                         }
                         Text(card.description.isEmpty ? "No description" : card.description).foregroundColor(.secondary).textSelection(.enabled)
                         Text("\(card.kind) · \(card.column) · revision \(card.revision)").font(.caption).foregroundColor(.secondary)
+                        Text(card.childProgressText).font(.callout).foregroundColor(.secondary)
                         if !card.reasons.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 Label("Waiting on", systemImage: "exclamationmark.circle").font(.subheadline.bold()).foregroundColor(.orange)

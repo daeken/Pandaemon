@@ -341,11 +341,42 @@ impl Board {
     }
     /// Return all cards in stable creation order.
     pub fn cards(&self) -> Result<Vec<Card>> {
-        let mut statement = self.conn.prepare("SELECT id FROM cards ORDER BY id")?;
-        let ids = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<Id>>>()?;
-        ids.into_iter().map(|id| get_card(&self.conn, id)).collect()
+        // A single statement reads parent links and columns from one SQLite
+        // snapshot even when another connection edits the board concurrently.
+        let mut statement = self.conn.prepare(
+            "SELECT id,parent_id,title,column_name,pause,revision FROM cards ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next()? {
+            let column: String = row.get(3)?;
+            let pause: String = row.get(4)?;
+            cards.push(Card {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                title: row.get(2)?,
+                column: Column::parse(&column)?,
+                pause: Pause::parse(&pause)?,
+                revision: row.get(5)?,
+            });
+        }
+        Ok(cards)
+    }
+    /// Return (completed, total) direct children, excluding Ideas.
+    /// A missing parent or a database read failure is an error, not an empty board.
+    pub fn child_counts(&self, id: Id) -> Result<(usize, usize)> {
+        let (completed, total): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(CASE WHEN c.column_name='done' THEN 1 END),
+                    COUNT(CASE WHEN c.column_name!='ideas' THEN 1 END)
+             FROM cards AS p LEFT JOIN cards AS c ON c.parent_id=p.id
+             WHERE p.id=?1 GROUP BY p.id",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .with_context(|| format!("read child counts for card {id}"))?;
+        Ok((usize::try_from(completed)?, usize::try_from(total)?))
     }
     /// Count explicitly blocked strict descendants, traversing every branch.
     pub fn blocked_descendants(&self, id: Id) -> Result<usize> {

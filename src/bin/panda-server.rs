@@ -6,7 +6,7 @@ use pandaemon::protocol::{Reply, Request, VERSION};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, BufRead, Write},
     path::Path,
@@ -117,8 +117,15 @@ impl Server {
         Ok(())
     }
 
-    fn board_card(&self, card: &Card, now: i64) -> Result<Value> {
+    fn counted_card(&self, card: &Card, counts: (usize, usize)) -> Result<Value> {
         let mut value = card_value(card)?;
+        value["completed_children"] = json!(counts.0);
+        value["total_children"] = json!(counts.1);
+        Ok(value)
+    }
+
+    fn board_card(&self, card: &Card, now: i64, counts: (usize, usize)) -> Result<Value> {
+        let mut value = self.counted_card(card, counts)?;
         value["blocked_descendants"] = json!(self.board.blocked_descendants(card.id)?);
         value["reasons"] = json!(self.board.eligibility(card.id, now)?.reasons);
         let metadata = pandaemon::runtime::metadata(card.id)?;
@@ -180,7 +187,7 @@ impl Server {
             input_products.push(product);
         }
         let mut result = json!({
-            "card": self.board_card(&card, now_seconds()?)?,
+            "card": self.board_card(&card, now_seconds()?, self.board.child_counts(card.id)?)?,
             "events": self.events(id)?,
             "revisions": self.board.history(id)?,
             "products": products,
@@ -507,14 +514,37 @@ impl Server {
                 self.admitted = false;
                 Ok(Reply::Ok)
             }
-            Request::Show => Ok(Reply::Card(card_value(&self.board.get_card(1)?)?)),
+            Request::Show => {
+                let card = self.board.get_card(1)?;
+                Ok(Reply::Card(
+                    self.counted_card(&card, self.board.child_counts(card.id)?)?,
+                ))
+            }
             Request::Board => {
                 let now = now_seconds()?;
                 let all = self.board.cards()?;
+                // Count from the same complete snapshot as returned parent links
+                // and columns, before applying the response size limit.
+                let mut counts: HashMap<i64, (usize, usize)> = HashMap::new();
+                for child in &all {
+                    if let Some(parent) = child.parent_id
+                        && child.column != Column::Ideas
+                    {
+                        let count = counts.entry(parent).or_default();
+                        count.1 += 1;
+                        if child.column == Column::Done {
+                            count.0 += 1;
+                        }
+                    }
+                }
                 let mut cards = Vec::new();
                 let mut bytes = 0;
                 for card in &all {
-                    let item = self.board_card(card, now)?;
+                    let item = self.board_card(
+                        card,
+                        now,
+                        counts.get(&card.id).copied().unwrap_or_default(),
+                    )?;
                     let size = serde_json::to_vec(&item)?.len() + 1;
                     ensure!(size < MAX_HISTORY_BYTES, "card exceeds the response limit");
                     if bytes + size > MAX_HISTORY_BYTES {
@@ -539,7 +569,11 @@ impl Server {
                 let card =
                     self.board
                         .create_card(parent, &title, column, &Attribution::new(actor))?;
-                Ok(Reply::Card(self.board_card(&card, now_seconds()?)?))
+                Ok(Reply::Card(self.board_card(
+                    &card,
+                    now_seconds()?,
+                    self.board.child_counts(card.id)?,
+                )?))
             }
             Request::Update {
                 id,
@@ -572,7 +606,11 @@ impl Server {
                 let card =
                     self.board
                         .edit_card(id, expected_revision, &edit, &Attribution::new(actor))?;
-                Ok(Reply::Card(self.board_card(&card, now_seconds()?)?))
+                Ok(Reply::Card(self.board_card(
+                    &card,
+                    now_seconds()?,
+                    self.board.child_counts(card.id)?,
+                )?))
             }
             Request::History { id } => Ok(Reply::Card(self.history(id)?)),
             Request::Ask { id, message } => Ok(Reply::Card(self.ask(id, message)?)),
@@ -618,7 +656,9 @@ impl Server {
                     },
                     &Attribution::new(actor),
                 )?;
-                Ok(Reply::Card(card_value(&card)?))
+                Ok(Reply::Card(
+                    self.counted_card(&card, self.board.child_counts(card.id)?)?,
+                ))
             }
         }
     }

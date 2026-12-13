@@ -8,6 +8,8 @@ struct Card: Decodable, Identifiable, Hashable {
     let pause: String
     let revision: Int
     let blockedDescendants: Int
+    let completedChildren: Int?
+    let totalChildren: Int?
     let reasons: [String]
     let kind: String
     let description: String
@@ -16,6 +18,8 @@ struct Card: Decodable, Identifiable, Hashable {
         case id, title, column, pause, revision, reasons, kind, description
         case parentID = "parent_id"
         case blockedDescendants = "blocked_descendants"
+        case completedChildren = "completed_children"
+        case totalChildren = "total_children"
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -26,13 +30,43 @@ struct Card: Decodable, Identifiable, Hashable {
         pause = try values.decodeIfPresent(String.self, forKey: .pause) ?? "Normal"
         revision = try values.decodeIfPresent(Int.self, forKey: .revision) ?? 1
         blockedDescendants = try values.decodeIfPresent(Int.self, forKey: .blockedDescendants) ?? 0
+        completedChildren = try values.decodeIfPresent(Int.self, forKey: .completedChildren)
+        totalChildren = try values.decodeIfPresent(Int.self, forKey: .totalChildren)
+        if let completed = completedChildren, completed < 0 {
+            throw DecodingError.dataCorruptedError(forKey: .completedChildren, in: values, debugDescription: "Child count cannot be negative")
+        }
+        if let total = totalChildren, total < 0 {
+            throw DecodingError.dataCorruptedError(forKey: .totalChildren, in: values, debugDescription: "Child count cannot be negative")
+        }
+        if let completed = completedChildren, let total = totalChildren, completed > total {
+            throw DecodingError.dataCorruptedError(forKey: .completedChildren, in: values, debugDescription: "Completed child count exceeds total")
+        }
         reasons = try values.decodeIfPresent([String].self, forKey: .reasons) ?? []
         kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "card"
         description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
     }
+
+    var childProgressText: String {
+        guard let completedChildren, let totalChildren else { return "Child progress unavailable" }
+        return "\(completedChildren) of \(totalChildren) children complete"
+    }
 }
 
-struct Board: Decodable { let cards: [Card] }
+struct Board: Decodable {
+    let cards: [Card]
+    let truncated: Int
+
+    enum CodingKeys: String, CodingKey { case cards, truncated }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        cards = try values.decode([Card].self, forKey: .cards)
+        truncated = try values.decodeIfPresent(Int.self, forKey: .truncated) ?? 0
+        if truncated < 0 {
+            throw DecodingError.dataCorruptedError(forKey: .truncated, in: values, debugDescription: "Omitted card count cannot be negative")
+        }
+    }
+}
 
 struct BoardTree {
     let cards: [Card]

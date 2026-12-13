@@ -26,6 +26,13 @@ struct MainView: View {
                     Button("Dismiss") { store.error = nil }.buttonStyle(.plain)
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.1))
             }
+            if store.truncated > 0 {
+                Label("Some cards are not shown (\(store.truncated) omitted). Child progress comes from the server.", systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundColor(.secondary)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08))
+            }
             if store.loading { Spacer(); ProgressView("Loading board…"); Spacer() }
             else if store.cards.isEmpty {
                 Spacer()
@@ -81,7 +88,7 @@ struct MainView: View {
                 Spacer()
                 if let card = store.tree.card(store.currentID) {
                     Button("Board details") { store.select(card.id) }.buttonStyle(.link)
-                    Text("\(store.tree.children(of: card.id).count) cards").foregroundColor(.secondary)
+                    Text(card.childProgressText).foregroundColor(.secondary)
                     if card.blockedDescendants > 0 { Label("\(card.blockedDescendants) blocked", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
                 }
             }.font(.subheadline)
@@ -94,7 +101,7 @@ struct MainView: View {
                 ForEach(BoardColumn.allCases, id: \.rawValue) { column in
                     let children = store.tree.children(of: store.currentID).filter { $0.column == column.rawValue }
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack { Text(column.label).font(.headline); Spacer(); Text("\(children.count)").foregroundColor(.secondary) }
+                        HStack { Text(column.label).font(.headline); Spacer(); Text(store.truncated > 0 ? "\(children.count) shown" : "\(children.count)").foregroundColor(.secondary) }
                         ScrollView {
                             LazyVStack(spacing: 8) {
                                 ForEach(children) { card in CardTile(card: card) }
@@ -123,7 +130,7 @@ struct CardTile: View {
                 if card.blockedDescendants > 0 { Label("\(card.blockedDescendants)", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
             }.font(.caption).foregroundColor(.secondary)
             HStack {
-                Text("\(store.tree.children(of: card.id).count) children").font(.caption).foregroundColor(.secondary)
+                Text(card.childProgressText).font(.caption).foregroundColor(.secondary)
                 Spacer()
                 Button("Open board") { store.open(card.id) }.buttonStyle(.link).font(.caption)
             }

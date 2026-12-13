@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class Store: ObservableObject {
     @Published var cards: [Card] = []
+    @Published var truncated = 0
     @Published var currentID: Int?
     @Published var selectedID: Int?
     @Published var error: String?
@@ -16,12 +17,13 @@ final class Store: ObservableObject {
     private let cli = CLI()
     private var detailGeneration = 0
     private var refreshing = false
+    private var refreshPending = false
 
     var tree: BoardTree { BoardTree(cards: cards) }
     var selected: Card? { tree.card(selectedID) }
 
     func refresh() {
-        guard !refreshing else { return }
+        guard !refreshing else { refreshPending = true; return }
         refreshing = true
         loading = cards.isEmpty
         let cli = cli
@@ -33,9 +35,14 @@ final class Store: ObservableObject {
                 switch result {
                 case .success(let board):
                     self.cards = board.cards
+                    self.truncated = board.truncated
                     self.error = nil
                     if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
                 case .failure(let error): self.error = error.localizedDescription
+                }
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.refresh()
                 }
             }
         }
@@ -79,7 +86,7 @@ final class Store: ObservableObject {
     private func refreshAfterError() {
         let cli = cli
         DispatchQueue.global(qos: .userInitiated).async {
-            if let board = try? cli.board() { DispatchQueue.main.async { self.cards = board.cards } }
+            if let board = try? cli.board() { DispatchQueue.main.async { self.cards = board.cards; self.truncated = board.truncated } }
         }
     }
 

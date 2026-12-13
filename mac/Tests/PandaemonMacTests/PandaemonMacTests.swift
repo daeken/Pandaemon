@@ -33,6 +33,45 @@ final class PandaemonMacTests: XCTestCase {
         XCTAssertEqual(card.kind, "card")
         XCTAssertEqual(card.blockedDescendants, 0)
         XCTAssertEqual(card.pause, "Normal")
+        XCTAssertNil(card.completedChildren)
+        XCTAssertNil(card.totalChildren)
+        XCTAssertEqual(card.childProgressText, "Child progress unavailable")
+    }
+
+    func testServerCountsRemainAuthoritativeWhenBoardIsTruncated() throws {
+        let fixture = #"{"truncated":7,"cards":[{"id":1,"parent_id":null,"title":"Project","blocked_descendants":2,"completed_children":2,"total_children":3},{"id":2,"parent_id":1,"title":"Visible","column":"Done","completed_children":0,"total_children":0}]}"#
+        let board = try JSONDecoder().decode(Board.self, from: Data(fixture.utf8))
+        XCTAssertEqual(board.truncated, 7)
+        XCTAssertEqual(BoardTree(cards: board.cards).children(of: 1).count, 1)
+        XCTAssertEqual(board.cards[0].childProgressText, "2 of 3 children complete")
+        XCTAssertEqual(board.cards[0].blockedDescendants, 2)
+        XCTAssertEqual(board.cards[1].childProgressText, "0 of 0 children complete")
+    }
+
+    func testPartialAndInvalidCounts() throws {
+        let partial = #"{"cards":[{"id":1,"title":"Old","completed_children":0}]}"#
+        let board = try JSONDecoder().decode(Board.self, from: Data(partial.utf8))
+        XCTAssertEqual(board.truncated, 0)
+        XCTAssertEqual(board.cards[0].childProgressText, "Child progress unavailable")
+        for counts in [#""completed_children":-1,"total_children":2"#, #""completed_children":3,"total_children":2"#, #""completed_children":"2","total_children":2"#] {
+            let json = "{\"cards\":[{\"id\":1,\"title\":\"Bad\",\(counts)}]}"
+            XCTAssertThrowsError(try JSONDecoder().decode(Board.self, from: Data(json.utf8)))
+        }
+    }
+
+    func testProgressUsesServerPairIndependentlyOfPauseAndColumn() throws {
+        let fixture = #"{"cards":[{"id":1,"title":"Empty","completed_children":0,"total_children":0},{"id":2,"title":"Waiting","completed_children":0,"total_children":1},{"id":3,"title":"Paused","pause":"Paused","column":"Done","completed_children":1,"total_children":1}]}"#
+        let cards = try JSONDecoder().decode(Board.self, from: Data(fixture.utf8)).cards
+        XCTAssertEqual(cards.map(\.childProgressText), ["0 of 0 children complete", "0 of 1 children complete", "1 of 1 children complete"])
+    }
+
+    func testOldClientIgnoresNewFields() throws {
+        struct OldCard: Decodable { let id: Int; let title: String }
+        struct OldBoard: Decodable { let cards: [OldCard] }
+        let fixture = #"{"cards":[{"id":1,"title":"Project","completed_children":2,"total_children":3}]}"#
+        let board = try JSONDecoder().decode(OldBoard.self, from: Data(fixture.utf8))
+        XCTAssertEqual(board.cards[0].id, 1)
+        XCTAssertEqual(board.cards[0].title, "Project")
     }
 
     func testHistorySnapshotToleratesUnknownAndMissingFields() {
