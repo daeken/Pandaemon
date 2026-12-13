@@ -1,5 +1,5 @@
 //! Audit a retained native integration checkout; never apply a patch or promote.
-use crate::{protocol::Request, runtime::scope};
+use crate::{hosted, protocol::Request, runner::AuditChecks, runtime::scope};
 use anyhow::{Context, Result, bail, ensure};
 use panda_board::{Attempt, Card, Column, Dependency, Input, Product, Revision};
 use panda_worker::Workspace;
@@ -19,8 +19,8 @@ const WORKER: &str = "panda-resume-integration";
 const MARKER: &[u8] = b"execution may require reconciliation\n";
 
 type BoardRequest<'a> = dyn FnMut(Request) -> Result<Value> + 'a;
-type Audit<'a> =
-    dyn FnMut(&Path, &str, Value, &mut dyn FnMut() -> Result<()>) -> Result<Value> + 'a;
+type Audit<'a> = dyn FnMut(&Path, &str, Value, AuditChecks<'_>, &mut dyn FnMut() -> Result<()>) -> Result<Value>
+    + 'a;
 
 struct Target<'a> {
     home: &'a Path,
@@ -477,7 +477,7 @@ fn resume(
     t: &Target<'_>,
     required_ci: &[String],
     request: &mut BoardRequest<'_>,
-    ready: &mut dyn FnMut() -> Result<()>,
+    ready: &mut dyn FnMut() -> Result<Option<hosted::AuditEvidence>>,
     audit: &mut Audit<'_>,
 ) -> Result<Product> {
     let pending = Pending::open(t.home, t.card)?;
@@ -500,11 +500,12 @@ fn resume(
             );
             verify_workspace(t, path, retained_ref, &original.implementation)?;
             pending.check()?;
-            // Refresh credentials only after proving the pre-reclaim identity.
-            ready()?;
+            // Verify optional external evidence and provider readiness before
+            // changing board state, and only after proving pre-reclaim identity.
+            let evidence = ready()?;
             ensure!(
                 self::original(t, request)? == original,
-                "integration board evidence changed during provider readiness"
+                "integration board evidence changed during audit preparation"
             );
             verify_workspace(t, path, retained_ref, &original.implementation)?;
             pending.check()?;
@@ -573,7 +574,16 @@ fn resume(
                     Ok(())
                 };
                 heartbeat()?;
-                let result = audit(path, t.commit, claim, &mut heartbeat)?;
+                let result = audit(
+                    path,
+                    t.commit,
+                    claim,
+                    AuditChecks {
+                        required_ci,
+                        evidence: evidence.as_ref(),
+                    },
+                    &mut heartbeat,
+                )?;
                 heartbeat()?;
                 verify_workspace(t, path, retained_ref, &original.implementation)?;
                 pending.check()?;
@@ -641,7 +651,13 @@ fn resume(
     )
 }
 
-/// Only complete the exact integration's board delivery. Hosted verification,
+#[derive(Default)]
+pub struct ResumeOptions<'a> {
+    pub required_ci: &'a [String],
+    pub evidence_run: Option<u64>,
+}
+
+/// Only complete the exact integration's board delivery. Pipeline verification,
 /// candidate publication, promotion and deployment are separate operations.
 pub fn run(
     home: &Path,
@@ -650,7 +666,7 @@ pub fn run(
     feature: i64,
     base: &str,
     commit: &str,
-    required_ci: &[String],
+    options: ResumeOptions<'_>,
 ) -> Result<Product> {
     ensure!(
         card > 1
@@ -681,28 +697,30 @@ pub fn run(
     };
     resume(
         &t,
-        required_ci,
+        options.required_ci,
         &mut |req| crate::local::board(&home, req),
         &mut || {
+            let evidence = options
+                .evidence_run
+                .map(|id| {
+                    hosted::audit_evidence(t.base, t.commit, id).with_context(|| {
+                        format!("diagnostic evidence run {id} not verified; marker retained")
+                    })
+                })
+                .transpose()?;
             crate::auth::refresh(&home).map_err(|_| {
                 anyhow::anyhow!("OpenAI unavailable; check Pandaemon Settings before resuming")
-            })
+            })?;
+            Ok(evidence)
         },
-        &mut |path, commit, claim, heartbeat| {
-            crate::runner::audit_retained_integration(
-                &home,
-                path,
-                commit,
-                claim,
-                heartbeat,
-                required_ci,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "native read-only integration audit failed: {}",
-                    crate::runner::execution_diagnostic(&e)
-                )
-            })
+        &mut |path, commit, claim, checks, heartbeat| {
+            crate::runner::audit_retained_integration(&home, path, commit, claim, heartbeat, checks)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "native read-only integration audit failed: {}",
+                        crate::runner::execution_diagnostic(&e)
+                    )
+                })
         },
     )
 }
