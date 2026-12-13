@@ -254,12 +254,12 @@ pub fn check_delivery(
     // input products, rather than accepting a model-supplied replacement.
     let inputs: Vec<Product> = serde_json::from_value(snapshot["inputs"].clone())?;
     let criteria = contract(job, &inputs)?.context("missing feature contract")?;
-    let criteria: Vec<scope::Criterion> = serde_json::from_value(criteria)?;
     match job.kind.as_str() {
         "planning" => {
             scope::planned_checks(result)?;
         }
-        "specification" | "revision" | "review" | "integration" => {
+        "specification" | "revision" | "review" => {
+            let criteria: Vec<scope::Criterion> = serde_json::from_value(criteria)?;
             let covered = scope::check_coverage(&criteria, &result["scope_checks"])?;
             if job.kind == "review" && verdict == "approved" {
                 let proposal = payload(one_input(&inputs, &["specification", "revised-work"])?)?;
@@ -268,15 +268,12 @@ pub fn check_delivery(
                     "cannot approve a feature with unresolved scope gaps"
                 );
             }
-            if job.kind == "integration" {
-                ensure!(
-                    covered,
-                    "cannot publish an integration with unresolved scope gaps"
-                );
-                scope::require_sources(&result["scope_checks"])?;
-                result[scope::AUDIT] =
-                    json!({"version":1,"commit":result["commit"],"criteria":criteria});
-            }
+        }
+        "integration" => {
+            scope::validate_integration(&criteria, result, &[])?;
+            scope::require_sources(&result["scope_checks"])?;
+            result[scope::AUDIT] =
+                json!({"version":1,"commit":result["commit"],"criteria":criteria});
         }
         _ => {}
     }

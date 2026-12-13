@@ -74,6 +74,8 @@ struct Receipt {
     verdict: Verdict,
 }
 
+use crate::{hosted::CheckProfile, runtime::scope::HostedDependency};
+
 trait Backend {
     fn preflight(&mut self) -> Result<()>;
     fn pending_marker(&mut self, card: i64) -> Result<bool>;
@@ -84,7 +86,7 @@ trait Backend {
     fn hosted(&mut self, target: &Target, session: &str) -> Result<Receipt>;
     fn load_receipt(&mut self, target: &Target) -> Result<Option<Receipt>>;
     fn store_receipt(&mut self, target: &Target, receipt: &Receipt) -> Result<()>;
-    fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<()>;
+    fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<CheckProfile>;
     fn promote(&mut self, commit: &str) -> Result<()>;
 }
 
@@ -174,6 +176,7 @@ struct Target {
     integration: Product,
     commit: String,
     result: Option<Product>,
+    hosted_dependencies: Vec<HostedDependency>,
 }
 
 fn target(backend: &mut impl Backend, feature: i64) -> Result<Target> {
@@ -236,7 +239,7 @@ fn target(backend: &mut impl Backend, feature: i64) -> Result<Target> {
         .filter(|oid| full_oid(oid))
         .context("integration is not a full lowercase GitHub commit SHA")?
         .to_owned();
-    crate::runtime::scope::require_audit(&payload, &commit)?;
+    let hosted_dependencies = crate::runtime::scope::require_audit(&payload, &commit)?;
     backend.check_scope_evidence(&commit, &payload["scope_checks"])?;
     let result = products(&verification)?
         .into_iter()
@@ -248,6 +251,7 @@ fn target(backend: &mut impl Backend, feature: i64) -> Result<Target> {
         integration,
         commit,
         result,
+        hosted_dependencies,
     })
 }
 
@@ -523,7 +527,7 @@ fn develop(backend: &mut impl Backend, feature: i64, promote: bool) -> Result<Re
     };
     let promoted = promote && receipt.verdict == Verdict::Passed;
     if promoted {
-        backend.revalidate(&expected, &receipt).with_context(|| {
+        let checked = backend.revalidate(&expected, &receipt).with_context(|| {
             format!(
                 "cannot revalidate hosted pass for {} at {}; not promoted",
                 receipt.commit, receipt.run_url
@@ -538,6 +542,13 @@ fn develop(backend: &mut impl Backend, feature: i64, promote: bool) -> Result<Re
                 && current.verification["paused"] == false
                 && current.result.as_ref() == Some(&delivery),
             "verification delivery or admission changed before promotion"
+        );
+        ensure!(
+            current
+                .hosted_dependencies
+                .iter()
+                .all(|dependency| dependency.required_check == checked),
+            "required criterion hosted CI profile was not established; not promoted"
         );
         backend.promote(&receipt.commit).with_context(|| format!(
             "hosted verification passed for {} at {}; promotion not confirmed; retry with the same base and --promote",
@@ -936,7 +947,7 @@ impl Backend for Controller<'_> {
         )
     }
 
-    fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<()> {
+    fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<CheckProfile> {
         let state_dir = self.candidate_dir(target).join("hosted");
         let meta = fs::symlink_metadata(&state_dir)?;
         ensure!(
@@ -958,8 +969,7 @@ impl Backend for Controller<'_> {
             run_attempt: receipt.run_attempt,
             workflow_sha: receipt.workflow_sha.clone(),
         };
-        crate::hosted::revalidate(&request, &hosted, || Ok(()))?;
-        Ok(())
+        Ok(crate::hosted::revalidate(&request, &hosted, || Ok(()))?)
     }
 
     fn promote(&mut self, commit: &str) -> Result<()> {
@@ -1072,6 +1082,7 @@ mod tests {
         stale_base: bool,
         marked_card: Option<i64>,
         uncertain_hosted: bool,
+        invalid_revalidation: bool,
     }
 
     impl Fake {
@@ -1118,7 +1129,14 @@ mod tests {
                 stale_base: false,
                 marked_card: None,
                 uncertain_hosted: false,
+                invalid_revalidation: false,
             }
+        }
+
+        fn dependencies(&mut self, rows: Value) {
+            let mut payload: Value = serde_json::from_str(&self.integration.payload).unwrap();
+            payload[crate::runtime::scope::HOSTED_DEPENDENCIES] = rows;
+            self.integration.payload = payload.to_string();
         }
 
         fn card(&self, id: i64) -> Value {
@@ -1245,11 +1263,12 @@ mod tests {
             self.ops.push("save");
             Ok(())
         }
-        fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<()> {
+        fn revalidate(&mut self, target: &Target, receipt: &Receipt) -> Result<CheckProfile> {
             assert_eq!(target.card, VERIFY);
             assert_eq!(*receipt, self.returned);
             self.ops.push("revalidate");
-            Ok(())
+            ensure!(!self.invalid_revalidation, "required hosted job missing");
+            Ok(CheckProfile::PandaemonMacosRustSwiftV1)
         }
         fn promote(&mut self, commit: &str) -> Result<()> {
             assert_eq!(commit, self.returned.commit);
@@ -1342,6 +1361,49 @@ mod tests {
         assert!(!develop(&mut fake, FEATURE, true)?.passed());
         assert!(fake.ops.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn conditional_scope_requires_the_revalidated_hosted_pass_before_promotion() -> Result<()> {
+        let rows =
+            json!([{"criterion_id":"plan-1","required_check":"pandaemon_macos_rust_swift_v1"}]);
+        let mut fake = Fake::new(Verdict::Passed);
+        fake.dependencies(rows.clone());
+        assert!(!develop(&mut fake, FEATURE, false)?.promoted);
+        fake.ops.clear();
+        fake.invalid_revalidation = true;
+        assert!(develop(&mut fake, FEATURE, true).is_err());
+        assert_eq!(fake.ops, ["revalidate"]);
+        fake.ops.clear();
+        fake.invalid_revalidation = false;
+        assert!(develop(&mut fake, FEATURE, true)?.promoted);
+        assert_eq!(fake.ops, ["revalidate", "promote"]);
+
+        let mut fake = Fake::new(Verdict::Failed);
+        fake.dependencies(rows.clone());
+        assert!(!develop(&mut fake, FEATURE, true)?.promoted);
+        assert!(!fake.ops.contains(&"promote"));
+
+        let mut fake = Fake::new(Verdict::Passed);
+        fake.dependencies(rows);
+        fake.returned.commit = "c".repeat(40);
+        assert!(develop(&mut fake, FEATURE, true).is_err());
+        assert!(fake.persisted.is_none() && fake.delivered.is_none());
+        assert!(!fake.ops.contains(&"promote"));
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_scope_rejects_unknown_checks_before_hosted_work() {
+        let mut fake = Fake::new(Verdict::Passed);
+        fake.dependencies(json!([{"criterion_id":"plan-1","required_check":"anything_green"}]));
+        assert!(
+            develop(&mut fake, FEATURE, true)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid hosted CI dependency")
+        );
+        assert_eq!(fake.ops, ["preflight", "native"]);
     }
 
     #[test]

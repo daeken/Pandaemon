@@ -93,16 +93,34 @@ impl SourceRef {
 }
 
 /// Feedback safe to show to the next model turn or the operator: only
-/// trusted wording and a 1-based row position, never submitted text or Git stderr.
+/// trusted wording, canonical criterion IDs and row positions, never free-form
+/// submitted text or Git stderr.
 #[derive(Debug)]
 pub(crate) struct AuditRejection {
     problem: &'static str,
     row: Option<usize>,
+    ids: Vec<String>,
 }
 
 impl AuditRejection {
     pub(crate) fn new(problem: &'static str) -> Self {
-        Self { problem, row: None }
+        Self {
+            problem,
+            row: None,
+            ids: Vec::new(),
+        }
+    }
+    fn for_ids(mut self, ids: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.ids = ids
+            .into_iter()
+            .filter_map(|id| {
+                let id = id.as_ref();
+                safe_criterion_id(id).then(|| id.to_owned())
+            })
+            .collect();
+        self.ids.sort();
+        self.ids.dedup();
+        self
     }
     fn at(self, row: usize) -> Self {
         Self {
@@ -117,7 +135,11 @@ impl std::fmt::Display for AuditRejection {
         if let Some(row) = self.row {
             write!(f, "scope_checks row {row}: ")?;
         }
-        f.write_str(self.problem)
+        f.write_str(self.problem)?;
+        if !self.ids.is_empty() {
+            write!(f, " (criteria: {})", self.ids.join(", "))?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for AuditRejection {}
@@ -232,13 +254,120 @@ fn parse_checks(checks: &Value) -> Result<Vec<Check>> {
     rows.iter().enumerate().map(|(row, check)| serde_json::from_value(check.clone()).map_err(|_| AuditRejection::new("invalid row shape; use id, status (covered or gap), evidence, and for covered rows in integration, behavior and verification objects with path, line (1-based integer), and excerpt").at(row).into())).collect()
 }
 
-pub(crate) fn validate_integration_coverage(criteria: &Value, checks: &Value) -> Result<bool> {
-    let criteria: Vec<Criterion> =
-        serde_json::from_value(criteria.clone()).context("invalid trusted integration criteria")?;
-    check_coverage(&criteria, checks)
+pub(crate) fn safe_criterion_id(id: &str) -> bool {
+    id == "goal"
+        || ["user-", "plan-"].into_iter().any(|prefix| {
+            id.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "10"
+                        | "11"
+                        | "12"
+                        | "13"
+                        | "14"
+                        | "15"
+                        | "16"
+                )
+            })
+        })
+}
+
+pub(crate) const HOSTED_DEPENDENCIES: &str = "hosted_ci_dependencies";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostedDependency {
+    criterion_id: String,
+    pub(crate) required_check: crate::hosted::CheckProfile,
+}
+
+fn hosted_dependencies(criteria: &[Criterion], result: &Value) -> Result<Vec<HostedDependency>> {
+    let Some(raw) = result.get(HOSTED_DEPENDENCIES) else {
+        return Ok(Vec::new());
+    };
+    let rows = raw
+        .as_array()
+        .filter(|rows| rows.len() <= criteria.len())
+        .ok_or_else(|| AuditRejection::new("hosted_ci_dependencies must be a bounded array"))?;
+    let mut seen = HashSet::new();
+    let mut dependencies = Vec::new();
+    for row in rows {
+        let dep: HostedDependency = serde_json::from_value(row.clone()).map_err(|_| {
+            AuditRejection::new("invalid hosted CI dependency; use criterion_id and required_check: pandaemon_macos_rust_swift_v1")
+        })?;
+        if !safe_criterion_id(&dep.criterion_id)
+            || !criteria.iter().any(|c| c.id == dep.criterion_id)
+        {
+            return Err(AuditRejection::new(
+                "hosted CI dependency must refer to an original criterion ID",
+            )
+            .into());
+        }
+        if !seen.insert(dep.criterion_id.clone()) {
+            return Err(AuditRejection::new("duplicate hosted CI dependency")
+                .for_ids([&dep.criterion_id])
+                .into());
+        }
+        dependencies.push(dep);
+    }
+    Ok(dependencies)
+}
+
+pub(crate) fn validate_integration(
+    criteria: &Value,
+    result: &Value,
+    required_ids: &[String],
+) -> Result<()> {
+    let criteria: Vec<Criterion> = serde_json::from_value(criteria.clone())
+        .map_err(|_| AuditRejection::new("invalid trusted integration criteria"))?;
+    require_coverage(&criteria, &result["scope_checks"])?;
+    let dependencies = hosted_dependencies(&criteria, result)?;
+    let missing: Vec<_> = required_ids
+        .iter()
+        .filter(|id| !dependencies.iter().any(|dep| dep.criterion_id == **id))
+        .collect();
+    if !missing.is_empty() {
+        return Err(
+            AuditRejection::new("missing explicitly required hosted CI dependency")
+                .for_ids(missing)
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn check_coverage(criteria: &[Criterion], checks: &Value) -> Result<bool> {
+    Ok(coverage_gaps(criteria, checks)?.is_empty())
+}
+
+#[derive(Debug)]
+pub(crate) struct ScopeGaps(AuditRejection);
+impl std::fmt::Display for ScopeGaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for ScopeGaps {}
+
+pub(super) fn require_coverage(criteria: &[Criterion], checks: &Value) -> Result<()> {
+    let gaps = coverage_gaps(criteria, checks)?;
+    if !gaps.is_empty() {
+        return Err(
+            ScopeGaps(AuditRejection::new("reported unresolved coverage").for_ids(gaps)).into(),
+        );
+    }
+    Ok(())
+}
+
+fn coverage_gaps(criteria: &[Criterion], checks: &Value) -> Result<Vec<String>> {
     let checks = parse_checks(checks)?;
     let mut remaining: HashSet<_> = criteria.iter().map(|c| c.id.as_str()).collect();
     for (row, check) in checks.iter().enumerate() {
@@ -258,18 +387,24 @@ pub(super) fn check_coverage(criteria: &[Criterion], checks: &Value) -> Result<b
         }
     }
     if !remaining.is_empty() {
-        return Err(AuditRejection::new("scope checks must cover every original criterion; compare IDs against feature_criteria").into());
+        return Err(AuditRejection::new(
+            "scope checks must cover every original criterion; missing IDs",
+        )
+        .for_ids(remaining)
+        .into());
     }
     Ok(checks
-        .iter()
-        .all(|check| matches!(check.status, Status::Covered)))
+        .into_iter()
+        .filter(|check| matches!(check.status, Status::Gap))
+        .map(|check| check.id)
+        .collect())
 }
 
 // Only integration finish can stamp this field. The hosted controller checks
 // it before using a target (including a previously delivered verification).
 pub(crate) const AUDIT: &str = "feature_scope_audit";
 
-pub(crate) fn require_audit(result: &Value, commit: &str) -> Result<()> {
+pub(crate) fn require_audit(result: &Value, commit: &str) -> Result<Vec<HostedDependency>> {
     let audit = &result[AUDIT];
     let criteria: Vec<Criterion> = serde_json::from_value(audit["criteria"].clone())
         .context("integration has no feature scope audit; re-plan this feature")?;
@@ -279,9 +414,58 @@ pub(crate) fn require_audit(result: &Value, commit: &str) -> Result<()> {
             && criteria
                 .first()
                 .is_some_and(|c| c.id == "goal" && !c.requirement.trim().is_empty())
-            && criteria.iter().any(|c| c.id == "plan-1")
-            && check_coverage(&criteria, &result["scope_checks"])?,
+            && criteria.iter().any(|c| c.id == "plan-1"),
         "integration has no complete scope audit for the exact commit"
     );
-    require_sources(&result["scope_checks"])
+    require_coverage(&criteria, &result["scope_checks"])?;
+    require_sources(&result["scope_checks"])?;
+    hosted_dependencies(&criteria, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_bindings_reject_duplicate_foreign_and_self_reported_passes() {
+        let criteria = serde_json::json!([{"id":"goal","requirement":"Outcome"},
+            {"id":"plan-9","requirement":"Hosted pass"}]);
+        let row = serde_json::json!({"criterion_id":"plan-9","required_check":"pandaemon_macos_rust_swift_v1"});
+        let mut result = serde_json::json!({"scope_checks":[
+            {"id":"goal","status":"covered","evidence":"Original behavior and test"},
+            {"id":"plan-9","status":"covered","evidence":"Committed verification; run pending"}]});
+        let required = ["plan-9".to_owned()];
+        for bad in [
+            serde_json::json!([row, row]),
+            serde_json::json!([{"criterion_id":"plan-8","required_check":row["required_check"]}]),
+            serde_json::json!([{"criterion_id":"plan-9","required_check":row["required_check"],"status":"passed"}]),
+            serde_json::Value::Null,
+        ] {
+            result[HOSTED_DEPENDENCIES] = bad;
+            assert!(validate_integration(&criteria, &result, &required).is_err());
+        }
+        result[HOSTED_DEPENDENCIES] = serde_json::json!([row]);
+        validate_integration(&criteria, &result, &required).unwrap();
+        result["scope_checks"][1]["status"] = serde_json::json!("gap");
+        let err = validate_integration(&criteria, &result, &required).unwrap_err();
+        assert!(err.is::<ScopeGaps>());
+        assert_eq!(
+            err.to_string(),
+            "reported unresolved coverage (criteria: plan-9)"
+        );
+    }
+
+    #[test]
+    fn criterion_diagnostics_never_interpolate_free_form_content() {
+        let criteria: Vec<Criterion> = serde_json::from_value(serde_json::json!([
+            {"id":"plan-9","requirement":"sensitive criterion text"},
+            {"id":"plan-1\nforged output","requirement":"sensitive criterion text"}
+        ]))
+        .unwrap();
+        let err = require_coverage(&criteria, &serde_json::json!([])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "scope checks must cover every original criterion; missing IDs (criteria: plan-9)"
+        );
+    }
 }

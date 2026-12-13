@@ -28,6 +28,14 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_secs(10);
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
+/// Positive evidence from the pinned macOS 15 workflow only: the locked
+/// Rust workspace (serial), Swift Mac client, and trusted receipt all passed.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CheckProfile {
+    PandaemonMacosRustSwiftV1,
+}
+
 #[derive(Debug)]
 pub struct HostedRequest<'a> {
     /// Controller-owned directory (outside all candidate worktrees), persisted
@@ -109,12 +117,13 @@ pub fn verify(
 /// For a promotion retry, independently recheck the exact delivered pass.
 /// Requires an existing terminal successful journal and checks GitHub's run
 /// and attempt-specific jobs again. Never creates state or dispatches a run.
-pub fn revalidate(
+pub(crate) fn revalidate(
     request: &HostedRequest<'_>,
     receipt: &HostedReceipt,
     heartbeat: impl FnMut() -> anyhow::Result<()>,
-) -> Result<()> {
-    revalidate_with(request, receipt, &mut Gh, heartbeat)
+) -> Result<CheckProfile> {
+    revalidate_with(request, receipt, &mut Gh, heartbeat)?;
+    Ok(CheckProfile::PandaemonMacosRustSwiftV1)
 }
 
 fn revalidate_with(
@@ -954,6 +963,7 @@ mod tests {
         bad_run: Option<(&'static str, Value)>,
         bad_receipt: Option<(&'static str, Value)>,
         failed_rust_step: Option<usize>,
+        swift_test_conclusion: Option<&'static str>,
     }
 
     fn repo() -> Value {
@@ -1084,8 +1094,17 @@ mod tests {
                     receipt["conclusion"] = json!("skipped");
                     receipt["steps"] = json!([]);
                 }
-                json!({"total_count": 3, "jobs": [rust,
-                    job(2, "Verify Swift", verification_steps("Mac client")), receipt]})
+                let mut swift = job(2, "Verify Swift", verification_steps("Mac client"));
+                if let Some(conclusion) = self.swift_test_conclusion {
+                    swift["steps"][1]["conclusion"] = json!(conclusion);
+                    if conclusion == "failure" {
+                        swift["conclusion"] = json!("failure");
+                        swift["steps"][2]["conclusion"] = json!("skipped");
+                        receipt["conclusion"] = json!("skipped");
+                        receipt["steps"] = json!([]);
+                    }
+                }
+                json!({"total_count": 3, "jobs": [rust, swift, receipt]})
             } else {
                 panic!("unexpected simulated endpoint: {target}");
             };
@@ -1353,6 +1372,35 @@ mod tests {
         assert_eq!(
             (api.posts, api.lookups, api.run_fetches, api.job_fetches),
             (1, 1, 4, 2)
+        );
+    }
+
+    #[test]
+    fn failed_or_skipped_swift_cannot_establish_a_hosted_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing_request = request(dir.path());
+        let mut api = Sim {
+            bad_run: Some(("conclusion", json!("failure"))),
+            swift_test_conclusion: Some("failure"),
+            ..Sim::default()
+        };
+        let Err(HostedError::TestFailed(receipt)) = run(&failing_request, &mut api, || Ok(()))
+        else {
+            panic!("expected a conclusive Swift test failure");
+        };
+        assert_eq!(
+            revalidate_with(&failing_request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim::default();
+        let passed = run(&request, &mut api, || Ok(())).unwrap();
+        api.swift_test_conclusion = Some("skipped");
+        assert_eq!(
+            revalidate_with(&request, &passed, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
         );
     }
 

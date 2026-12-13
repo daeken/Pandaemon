@@ -329,6 +329,7 @@ fn offline(
 ) -> Result<Product> {
     resume(
         &repo.target(),
+        &[],
         &mut |request| board.request(request),
         &mut || {
             readiness.set(readiness.get() + 1);
@@ -510,6 +511,7 @@ fn refuses_dirty_missing_or_wrong_workspace_and_conflicting_revision() -> Result
                 commit: &repo.implementation,
                 ..repo.target()
             },
+            &[],
             &mut |req| board.request(req),
             &mut || panic!("wrong head cannot refresh"),
             &mut |_, _, _, _| panic!("wrong head cannot audit")
