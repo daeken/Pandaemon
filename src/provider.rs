@@ -93,11 +93,19 @@ fn command(codex: &Path) -> Command {
             command.env(name, value);
         }
     }
-    let mut paths = vec![std::path::PathBuf::from("/usr/bin"), "/bin".into(), "/usr/sbin".into(), "/sbin".into(), "/opt/homebrew/bin".into()];
+    let mut paths = vec![
+        std::path::PathBuf::from("/usr/bin"),
+        "/bin".into(),
+        "/usr/sbin".into(),
+        "/sbin".into(),
+        "/opt/homebrew/bin".into(),
+    ];
     if let Some(home) = std::env::var_os("HOME") {
         paths.push(std::path::PathBuf::from(home).join(".cargo/bin"));
     }
-    if let Ok(path) = std::env::join_paths(paths) {command.env("PATH", path);}
+    if let Ok(path) = std::env::join_paths(paths) {
+        command.env("PATH", path);
+    }
     command
 }
 

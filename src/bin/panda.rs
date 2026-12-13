@@ -30,6 +30,15 @@ enum Action {
         #[arg(value_parser=["openai","deepseek","jev"])]
         provider: String,
     },
+    /// Build and deploy the exact integration consumed by a successful verification.
+    Ship {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        card: i64,
+        #[arg(long)]
+        wait: bool,
+    },
     /// Stage an executable and enqueue a supervised trial. Repeat an ID to retrieve its receipt.
     Deploy {
         binary: PathBuf,
@@ -177,47 +186,77 @@ struct LocalWorkspace {
 #[derive(Subcommand)]
 enum WorkspaceAction {
     /// Read a trusted Bash program from stdin and run it once under an operation ID.
-    Bash { #[arg(long)] operation: String },
+    Bash {
+        #[arg(long)]
+        operation: String,
+    },
     /// Commit the card's changes to its durable local ref.
-    Commit { #[arg(long)] message: String },
+    Commit {
+        #[arg(long)]
+        message: String,
+    },
     /// Cherry-pick the exact input revision into this integration worktree.
     Integrate,
 }
 
 impl LocalWorkspace {
-    fn execute(self, home:&Path)->Result<Value> {
-        use panda_worker::{Workspace,SessionBinding};
+    fn execute(self, home: &Path) -> Result<Value> {
+        use panda_worker::{SessionBinding, Workspace};
         use std::io::Read;
         let token = session(Some(&self.ticket))?;
-        let assignment = agent(home,json!({"op":"call_tool","session":token,"name":"assignment","args":{}}))?;
+        let assignment = agent(
+            home,
+            json!({"op":"call_tool","session":token,"name":"assignment","args":{}}),
+        )?;
         let id = assignment["card"]["id"].as_i64().context("missing card")?;
-        let kind = assignment["job"]["kind"].as_str().context("missing card type")?;
-        let input_commit = |name:&str|->Result<String>{
-            let product = assignment["inputs"].as_array().context("missing inputs")?.iter().find(|p|p["name"]==name).context("missing product")?;
-            let result: Value = serde_json::from_str(product["payload"].as_str().context("missing payload")?)?;
+        let kind = assignment["job"]["kind"]
+            .as_str()
+            .context("missing card type")?;
+        let input_commit = |name: &str| -> Result<String> {
+            let product = assignment["inputs"]
+                .as_array()
+                .context("missing inputs")?
+                .iter()
+                .find(|p| p["name"] == name)
+                .context("missing product")?;
+            let result: Value =
+                serde_json::from_str(product["payload"].as_str().context("missing payload")?)?;
             let sha = result["commit"].as_str().context("missing commit")?;
-            ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit()),"invalid commit");
+            ensure!(
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid commit"
+            );
             Ok(sha.to_string())
         };
-        let base = if kind=="verification" {input_commit("integrated-revision")?} else {self.base};
+        let base = if kind == "verification" {
+            input_commit("integrated-revision")?
+        } else {
+            self.base
+        };
         let workspace = Workspace::open(&home.join("workspaces"), &self.repo, id, &base)?;
         match self.command {
             None => Ok(json!({"card":id, "path":workspace.path(), "base":base})),
-            Some(WorkspaceAction::Bash{operation}) => {
-                let mut script=String::new();
+            Some(WorkspaceAction::Bash { operation }) => {
+                let mut script = String::new();
                 std::io::stdin().read_to_string(&mut script)?;
-                let binding = SessionBinding { panda:std::env::current_exe()?, socket:home.to_path_buf(),session:token };
-                let result = workspace.bash_with_session(&operation,&script,&binding)?;
-                Ok(json!({"exit_code":result.exit_code,"stdout":String::from_utf8_lossy(&result.stdout),
+                let binding = SessionBinding {
+                    panda: std::env::current_exe()?,
+                    socket: home.to_path_buf(),
+                    session: token,
+                };
+                let result = workspace.bash_with_session(&operation, &script, &binding)?;
+                Ok(
+                    json!({"exit_code":result.exit_code,"stdout":String::from_utf8_lossy(&result.stdout),
                     "stderr":String::from_utf8_lossy(&result.stderr),"stdout_truncated":result.stdout_truncated,
-                    "stderr_truncated":result.stderr_truncated}))
+                    "stderr_truncated":result.stderr_truncated}),
+                )
             }
-            Some(WorkspaceAction::Commit{message}) => {
-                ensure!(kind=="implementation","requires an implementation card");
+            Some(WorkspaceAction::Commit { message }) => {
+                ensure!(kind == "implementation", "requires an implementation card");
                 Ok(json!({"commit":workspace.commit(&message)?}))
             }
             Some(WorkspaceAction::Integrate) => {
-                ensure!(kind=="integration","requires an integration card");
+                ensure!(kind == "integration", "requires an integration card");
                 Ok(json!({"commit":workspace.cherry_pick(&input_commit("implementation")?)?}))
             }
         }
@@ -325,6 +364,9 @@ fn main() -> Result<()> {
             let mut status = serde_json::to_value(releases::read(&home)?)?;
             status["supervisor_running"] = releases::supervisor_running(&home)?.into();
             status
+        }
+        Action::Ship { repo, card, wait } => {
+            serde_json::to_value(pandaemon::self_deploy::verified(&home, &repo, card, wait)?)?
         }
         Action::Deploy {
             binary,

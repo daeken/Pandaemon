@@ -87,7 +87,9 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
     loop {
         match owner.try_lock() {
             Ok(()) => break,
-            Err(TryLockError::WouldBlock) if Instant::now() < limit => sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) if Instant::now() < limit => {
+                sleep(Duration::from_millis(5))
+            }
             Err(err) => return Err(err).context("supervisor already running"),
         }
     }
