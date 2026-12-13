@@ -8,7 +8,9 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_SECRET: u64 = 16 * 1024;
@@ -203,25 +205,34 @@ struct Prepared {
     header: String,
     body: Value,
 }
+fn prepare_openai(secrets: &Path, instructions: &str, input: &[Value]) -> Result<Prepared> {
+    let auth = openai(secrets)?.ok_or_else(|| anyhow::anyhow!("OpenAI is not connected"))?;
+    ensure!(
+        scope_ok(&auth) && current(&auth),
+        "OpenAI token is expired or lacks subscription scope; no refresh attempted"
+    );
+    let token = auth
+        .access_token
+        .filter(|v| header_safe(v))
+        .ok_or_else(|| anyhow::anyhow!("OpenAI is not connected"))?;
+    Ok(Prepared {
+        url: OPENAI,
+        header: format!("Authorization: Bearer {token}"),
+        body: json!({"model":"gpt-6.1-terra","instructions":instructions,"input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}}),
+    })
+}
+
 fn prepare(secrets: &Path, provider: &str, input: &Value) -> Result<Prepared> {
     match provider {
         "openai" => {
             let prompt = text_field(input, "prompt", MAX_BODY)?;
-            let auth =
-                openai(secrets)?.ok_or_else(|| anyhow::anyhow!("OpenAI is not connected"))?;
-            ensure!(
-                scope_ok(&auth) && current(&auth),
-                "OpenAI token is expired or lacks subscription scope; no refresh attempted"
-            );
-            let token = auth
-                .access_token
-                .filter(|v| header_safe(v))
-                .ok_or_else(|| anyhow::anyhow!("OpenAI is not connected"))?;
-            Ok(Prepared {
-                url: OPENAI,
-                header: format!("Authorization: Bearer {token}"),
-                body: json!({"model":"gpt-6.1-terra","instructions":"Answer the user's request.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}],"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}}),
-            })
+            prepare_openai(
+                secrets,
+                "Answer the user's request.",
+                &[
+                    json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}),
+                ],
+            )
         }
         "deepseek" => {
             let prompt = text_field(input, "prompt", MAX_BODY)?;
@@ -280,8 +291,16 @@ fn curl_config(prepared: &Prepared) -> Result<String> {
 }
 
 fn transport(prepared: &Prepared) -> Result<Vec<u8>> {
+    transport_with_heartbeat(prepared, &mut || Ok(()))
+}
+
+fn transport_with_heartbeat(
+    prepared: &Prepared,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     let config = curl_config(prepared)?;
-    let mut child = Command::new("/usr/bin/curl")
+    let mut command = Command::new("/usr/bin/curl");
+    command
         .args([
             "-q",
             "--silent",
@@ -304,36 +323,8 @@ fn transport(prepared: &Prepared) -> Result<Vec<u8>> {
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| anyhow::anyhow!("provider transport unavailable"))?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("provider transport unavailable"))?;
-    if input.write_all(config.as_bytes()).is_err() {
-        drop(input);
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("provider transport failed");
-    }
-    drop(input);
-    let mut output = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("provider transport unavailable"))?
-        .take(MAX_RESPONSE + 128)
-        .read_to_end(&mut output);
-    if read.is_err() || output.len() as u64 > MAX_RESPONSE + 100 {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("provider response exceeded the size limit or could not be read");
-    }
-    let exit = child
-        .wait()
-        .map_err(|_| anyhow::anyhow!("provider transport failed"))?;
-    ensure!(exit.success(), "provider transport failed");
+        .stderr(Stdio::null());
+    let mut output = run_transport(&mut command, &config, Duration::from_secs(5), heartbeat)?;
     let marker = b"\nPANDA_HTTP_STATUS:";
     let position = output
         .windows(marker.len())
@@ -346,6 +337,123 @@ fn transport(prepared: &Prepared) -> Result<Vec<u8>> {
     );
     output.truncate(position);
     Ok(output)
+}
+
+// The pipe threads never see the lease callback. The caller keeps renewing the
+// lease while either pipe or the child is pending, and cancels/reaps on failure.
+fn run_transport(
+    command: &mut Command,
+    config: &str,
+    interval: Duration,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut child = command
+        .spawn()
+        .map_err(|_| anyhow::anyhow!("provider transport unavailable"))?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(config.as_bytes()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let mut bytes = Vec::new();
+            let result = output.take(MAX_RESPONSE + 128).read_to_end(&mut bytes);
+            let _ = tx.send(result.map(|_| bytes));
+        });
+        let result = (|| {
+            let mut next_beat = Instant::now() + interval;
+            let output = loop {
+                match rx.recv_timeout(next_beat.saturating_duration_since(Instant::now())) {
+                    Ok(Ok(bytes)) if bytes.len() as u64 <= MAX_RESPONSE + 100 => break bytes,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        heartbeat()?;
+                        next_beat = Instant::now() + interval;
+                    }
+                    _ => bail!("provider response exceeded the size limit or could not be read"),
+                }
+            };
+            // Normally EOF and child exit are adjacent; don't block the lease
+            // loop even if the provider process closed stdout before exiting.
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        ensure!(status.success(), "provider transport failed");
+                        break;
+                    }
+                    Ok(None) => {
+                        let remaining = next_beat.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            heartbeat()?;
+                            next_beat = Instant::now() + interval;
+                        } else {
+                            thread::sleep(remaining.min(Duration::from_millis(20)));
+                        }
+                    }
+                    Err(_) => bail!("provider transport failed"),
+                }
+            }
+            ensure!(
+                matches!(writer.join(), Ok(Ok(()))),
+                "provider transport failed"
+            );
+            Ok(output)
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    })
+}
+
+fn contains_value(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(needle),
+        Value::Array(items) => items.iter().any(|item| contains_value(item, needle)),
+        Value::Object(items) => items
+            .iter()
+            .any(|(key, item)| key.contains(needle) || contains_value(item, needle)),
+        _ => false,
+    }
+}
+
+pub(crate) fn worker_openai(
+    secrets: &Path,
+    instructions: &str,
+    input: &[Value],
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(secrets.join("openai.json"))
+            .map_err(|_| anyhow::anyhow!("OpenAI credential storage is unavailable"))?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "OpenAI credential record must be a single-link regular file"
+        );
+    }
+    let prepared = prepare_openai(secrets, instructions, input)?;
+    let token = prepared
+        .header
+        .strip_prefix("Authorization: Bearer ")
+        .expect("OpenAI bearer header");
+    ensure!(
+        !contains_value(&prepared.body, token),
+        "worker input contains provider credential"
+    );
+    let raw = transport_with_heartbeat(&prepared, heartbeat)?;
+    let text = parse_openai(&raw)?["text"]
+        .as_str()
+        .expect("parsed OpenAI text")
+        .to_owned();
+    ensure!(
+        !text.contains(token)
+            && !serde_json::from_str::<Value>(&text)
+                .is_ok_and(|value| contains_value(&value, token)),
+        "worker response contains provider credential"
+    );
+    Ok(text)
 }
 
 fn parse_openai(raw: &[u8]) -> Result<Value> {
@@ -630,6 +738,48 @@ mod tests {
         assert!(prepare(dir.path(), "custom", &json!({"prompt":"x"})).is_err());
         Ok(())
     }
+    #[test]
+    fn worker_uses_heartbeat_to_cancel_a_pending_transport() {
+        let mut child = Command::new("/bin/sleep");
+        child.arg("30").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let start = Instant::now();
+        let mut beats = 0;
+        let error = run_transport(&mut child, "", Duration::from_millis(5), &mut || {
+            beats += 1;
+            ensure!(beats < 2, "synthetic lease lost");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic lease lost");
+        assert_eq!(beats, 2);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn worker_refuses_to_send_credential_in_context() -> Result<()> {
+        let dir = fixture();
+        let en =
+            json!({"accessToken":"synthetic-worker-token", "scope":SCOPE, "expiresAt":i64::MAX})
+                .to_string();
+        put(dir.path(), "openai.json", &en);
+        let error = worker_openai(
+            dir.path(),
+            "test",
+            &[json!({"role":"user","content":"do not send synthetic-worker-token"})],
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "worker input contains provider credential"
+        );
+        fs::rename(dir.path().join("openai.json"), dir.path().join("other"))?;
+        std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("openai.json"))?;
+        let error = worker_openai(dir.path(), "test", &[], &mut || Ok(())).unwrap_err();
+        assert!(error.to_string().contains("single-link regular file"));
+        Ok(())
+    }
+
     #[test]
     fn validated_protocols_fail_closed() -> Result<()> {
         let stream = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
