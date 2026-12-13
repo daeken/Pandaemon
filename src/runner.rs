@@ -377,6 +377,33 @@ fn run_integration_audit(
     unreachable!("positive turn budget returns on the last attempt")
 }
 
+/// Native read-only audit of an already-checked-out integration. The caller
+/// must first establish the workspace's provenance and acquire the matching lease.
+/// Returns a normalized delivery result, without a server-generated audit stamp.
+// The separate resume command is the production consumer of this entry point.
+#[allow(dead_code)]
+pub(crate) fn audit_retained_integration(
+    home: &Path,
+    path: &Path,
+    commit: &str,
+    claim: Value,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    let job =
+        parse_job(claim).map_err(|_| anyhow::anyhow!("invalid retained integration assignment"))?;
+    let secrets = crate::auth::secrets(home);
+    run_integration_audit(
+        path,
+        commit,
+        &job,
+        &mut |path, prompt, writable, heartbeat| {
+            ensure!(!writable, "retained integration audit cannot write");
+            crate::native::invoke(&secrets, path, prompt, false, heartbeat)
+        },
+        heartbeat,
+    )
+}
+
 fn perform(
     home: &Path,
     repo: &Path,
