@@ -4,11 +4,11 @@ This is separate from the [launcher regression](README.md). Run on macOS with Xc
 
 ```sh
 bash scripts/tests/offline-self-build-rehearsal.sh \
-  "$HOME/.rustup/toolchains/stable-$(uname -m)-apple-darwin/bin" \
+  "$(dirname "$(rustup which rustc)")" \
   "$HOME/.cargo/registry" > /private/tmp/panda-self-build-evidence.json
 ```
 
-Optional third argument: a **trusted** local Git revision to archive (default `HEAD`). The runner exports only the tracked Rust build inputs, bundled skills/workflow, and focused board tests. Git metadata, untracked files, `.pandaemon`, settings, the app, and Cargo configuration/credentials are not copied. It starts fresh Git history with no remote and passes a different explicit `--home` to every Pandaemon process. The macOS sandbox denies network and writes outside the temporary root (except `/dev/null`); the build/run phase cannot read the original checkout or the operator's home apart from the toolchain. All builds use locked, offline Cargo and fail on a cache miss. Run only through the wrapper; the Python driver does not install a sandbox by itself. No installer, service registration, real settings, or provider is used. The wrapper removes the temporary root on exit, so save stdout if you want the receipts and exact board rows. Progress and failure diagnostics go to stderr.
+Optional third positional argument: a **trusted** local Git revision to archive (default `HEAD`). The Rust-only runner exports only the tracked Rust build inputs, bundled skills/workflow, and focused board tests. Git metadata, untracked files, `.pandaemon`, settings, the app, and Cargo configuration/credentials are not copied. It starts fresh Git history with no remote and passes a different explicit `--home` to every Pandaemon process. The macOS sandbox denies network and writes outside the temporary root (except `/dev/null`); the build/run phase cannot read the original checkout or the operator's home apart from the toolchain. All builds use locked, offline Cargo and fail on a cache miss. Run only through the wrapper; the Python driver does not install a sandbox by itself. No installer, service registration, real settings, or provider is used. The wrapper removes the temporary root on exit, so save stdout if you want the receipts and exact board rows. Progress and failure diagnostics go to stderr.
 
 ## What it exercises
 
@@ -25,4 +25,29 @@ Optional third argument: a **trusted** local Git revision to archive (default `H
 | Idea leaf | 0/0 | 0/0 |
 | Nested Backlog leaf | 0/0 | 0/0 |
 
-The root row has the same ID, revision, and non-count fields: its `0/8 → 0/1` change cannot be explained by the release card closing. The feature row's numerator does change when the release closes; its denominator change is the count fix. `panda board`, `show`, and `history` exercise real CLI read-back; there is no native UI or historical case-specific explanation claim. The recovery half deliberately uses low-level deployment for fault injection; a failed *guarded* `ship` would instead need its own reviewed and verified fault commit before a successor repair could be selected. Mac rendering/log opening, hosted verification, unattended development with a real model, and a release on the live host are outside this run. The count regression and injected fault exist only in temporary Git commits, not production code. Output IDs, timestamps, synthetic commits, and digests need not be identical between runs.
+The root row has the same ID, revision, and non-count fields: its `0/8 → 0/1` change cannot be explained by the release card closing. The feature row's numerator does change when the release closes; its denominator change is the count fix. `panda board`, `show`, and `history` exercise real CLI read-back. The recovery half deliberately uses low-level deployment for fault injection; a failed *guarded* `ship` would instead need its own reviewed and verified fault commit before a successor repair could be selected. Hosted verification, unattended development with a real model, and a release on the live host are outside this run. The count regression and injected fault exist only in temporary Git commits, not production code. Output IDs, timestamps, synthetic commits, and digests need not be identical between runs.
+
+## Combined server and Mac offscreen proof
+
+On a Mac with a working graphical login session and an Xcode/CLT Swift compiler and macOS SDK, run from the rehearsal checkout (replace the toolchain path if not using rustup):
+
+```sh
+set -e
+rust_bin=$(dirname "$(rustup which rustc)")
+registry="$HOME/.cargo/registry"
+bash -n scripts/tests/offline-self-build-rehearsal.sh
+bash scripts/tests/offline-self-build-rehearsal.sh --with-mac \
+  "$rust_bin" "$registry" > /private/tmp/panda-self-build-mac-evidence.json
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["mac_offscreen"] == {"test": "mac_offscreen.swift", "result": "passed"}' \
+  /private/tmp/panda-self-build-mac-evidence.json
+```
+
+Omit `--with-mac` to repeat the Rust-only test; it does not archive or compile Swift, and its JSON has no `mac_offscreen` key. The combined test exits nonzero if the harness cannot compile, a required snapshot is missing, or an expected view does not paint. Use current `HEAD` or a trusted revision that includes the Mac harness; an older Rust-only revision is not a valid combined input.
+
+The combined wrapper separately archives the production Mac sources and the test from the same Git revision. Inside the sandbox it compiles a test library and a standalone Swift harness, not an app bundle. After the disposable supervisor stops, the harness receives the complete board responses from before the fault, after automatic rollback and after promotion, the closed `ask` response, and both actual release-card history responses. It points the production log preview at the real fault log still in the temporary rehearsal home. The test requires the production views to paint:
+
+- **Board:** `0 of 8` before the fault and after rollback, then `0 of 1` after promotion; the feature header changes from `8 of 10` to `9 of 9`.
+- **Closed answer:** the answer's limit on what it can establish, and the five exact card/product/revision addresses for the definition, approval, implementation, integration, and verification. The expected addresses come from independently checked products, not from the answer renderer.
+- **Release history and log:** the failed deployment and stale-probe reason after rollback, both failed and confirmed deployments after promotion, and the reason in the retained on-disk log rendered by the production preview after promotion.
+
+The harness uses never-ordered AppKit windows. It checks exact native label strings and requires the visible labels to change their own offscreen pixels when cleared; a JSON-only assertion or a mounted but clipped label is not enough. The harness injects board snapshots instead of driving the installed CLI or a live refresh, and hosts the log sheet body directly. It does not verify clicking the log/citation buttons, citation-sheet fetching, window-server compositing, installation, or a human's response. The outer sandbox remains in effect for Swift, its compiler subprocesses, and the harness and denies the LaunchServices daemon lookup in combined mode. The harness never activates the app, registers a service, or uses a live home or network. This is an integration check, not a pixel baseline across all OS versions, styles, or window sizes.

@@ -14,6 +14,7 @@ import time
 
 ROOT = Path(sys.argv[1]).resolve()
 ARCHIVED_SHA = sys.argv[2]
+WITH_MAC = sys.argv[3] == "1"
 REPO = ROOT / "repo"
 HOME = ROOT / "panda-home"
 TARGET = ROOT / "target"
@@ -157,8 +158,8 @@ def log_for(receipt):
     return log.read_bytes()
 
 
-def release_events(id):
-    return [e["payload"] for e in history(id)["events"] if e["kind"] == "release_result"]
+def release_events(snapshot):
+    return [e["payload"] for e in snapshot["events"] if e["kind"] == "release_result"]
 
 
 def fallback_readback(release, generation):
@@ -299,9 +300,11 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     assert failure["release"]["sha256"] in recovered["rejected"]
     assert recovered["generation"] == initial_generation + 2
     assert recovered["confirmed"] == prior["release"] and recovered["pid"] != trial["pid"]
-    assert cli("board") == before
+    after_rollback = cli("board")
+    assert after_rollback == before
     failed_event = {"deployment": bad["id"], "evidence": failure}
-    assert release_events(release_id) == [failed_event]
+    rollback_history = history(release_id)
+    assert release_events(rollback_history) == [failed_event]
     failed_log = log_for(failure)
     assert failure["reason"].encode() in failed_log
 
@@ -326,21 +329,24 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     assert success["release"]["sha256"] == digest(good_binary)
     assert len({r["release"]["sha256"] for r in (prior, failure, success)}) == 3
     assert shipped["deployments"][bad["id"]] == failure and log_for(failure) == failed_log
-    events = release_events(release_id)
+    promoted_history = history(release_id)
+    events = release_events(promoted_history)
     assert events == [failed_event, {"deployment": success["id"], "evidence": success}]
     after = cli("board")
     assert row(after, release_id)["column"] == "Done"
     delivered = product(after, "release", "release-result")
     assert payload(delivered)["receipt"] == success and payload(delivered)["commit"] == sha
     assert delivered["inputs"] == direct_pins
-    assert ship() == success and release_events(release_id) == events
+    assert ship() == success and release_events(history(release_id)) == events
     assert counts(cli("show")) == [0, 1]
     assert counts(history(feature_id)["card"]) == [9, 9]
-    implementation = keyed(after, "implement")["id"]
-    answer = cli("ask", implementation, "--message", f"What rule applied to card #{challenge_id}?")["answer"]["payload"]
+    implementation = product(after, "implement", "implementation")
+    closed_answer = cli("ask", implementation["card_id"], "--message", f"What rule applied to card #{challenge_id}?")
+    answer = closed_answer["answer"]["payload"]
     [reviewed] = answer["trace"]["reviewed_definitions"]
     [checked] = answer["trace"]["verifications"]
     for citation, expected in ((reviewed["definition"], definition), (reviewed["review"], review),
+                               (answer["trace"]["implementation"], implementation),
                                (checked["integration"], integration), (checked["verification"], verification)):
         assert {k: citation[k] for k in pin(expected)} == pin(expected)
         assert citation["card_id"] == expected["card_id"] and citation["inputs"] == expected["inputs"]
@@ -375,6 +381,11 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     assert cli("status")["confirmed"] == success["release"]
     assert git("rev-parse", "HEAD") == base and git("status", "--porcelain") == ""
     assert not git("remote")
+    if WITH_MAC:
+        # Transfer the actual CLI response shapes, not rows synthesized for Swift.
+        write_mac_inputs(before, after_rollback, after, rollback_history, promoted_history,
+                         closed_answer, feature_id, [definition, review, implementation, integration, verification],
+                         failure, success)
     return {
         "archive_revision": ARCHIVED_SHA, "rustc": run("rustc", "--version").strip(),
         "generations": {"prior": initial_generation, "bad_trial": trial["generation"],
@@ -388,12 +399,64 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     }
 
 
+def write_mac_inputs(before, rollback, after, rollback_history, promoted_history,
+                     answer, feature_id, citations, failure, success):
+    inputs = ROOT / "mac-inputs"
+    inputs.mkdir()
+    for name, value in {
+        "before": before, "rollback": rollback, "after": after,
+        "rollback-history": rollback_history, "promoted-history": promoted_history, "answer": answer,
+        "expected": {"feature": feature_id, "citations": [pin(p) | {"card_id": p["card_id"]} for p in citations],
+                     "failure": failure, "success": success},
+    }.items():
+        (inputs / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+
+
+def build_mac():
+    progress("Compiling the offscreen Mac rehearsal harness")
+    mac_src = ROOT / "mac-src"
+    mac_src.mkdir()
+    run("/usr/bin/tar", "-xf", ROOT / "mac.tar", "-C", mac_src)
+    build = ROOT / "swift-build"
+    build.mkdir()
+    # SwiftUI macros on newer SDKs cannot acquire a nested sandbox. They and
+    # all other compiler subprocesses inherit the wrapper's sandbox instead.
+    compiler = run("/usr/bin/xcrun", "--no-cache", "--find", "swiftc").strip()
+    sdk = run("/usr/bin/xcrun", "--no-cache", "--sdk", "macosx", "--show-sdk-path").strip()
+    swiftc = [compiler, "-sdk", sdk, "-disable-sandbox", "-module-cache-path", build / "modules", "-parse-as-library"]
+    # If SwiftUI is macro-backed, load the installed SDK plugin directly into
+    # swiftc, bypassing the external plugin server's nested sandbox.
+    plugin = Path(sdk).resolve().parent.parent / "usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
+    if plugin.is_file():
+        swiftc += ["-load-plugin-library", plugin]
+    sources = sorted((mac_src / "mac/Sources/PandaemonMac").glob("*.swift"))
+    # Compile the production sources as a testable library. The app entry point
+    # is never invoked. Avoid SwiftPM's host cache/build service entirely.
+    with (ROOT / "swift-build.log").open("w") as log:
+        run(*swiftc, "-module-name", "PandaemonMac", "-emit-module", "-emit-library", "-enable-testing",
+            "-emit-module-path", build / "PandaemonMac.swiftmodule", "-o", build / "libPandaemonMac.dylib",
+            *sources, timeout=120, log=log)
+        run(*swiftc, "-I", build, "-L", build, "-lPandaemonMac", "-Xlinker", "-rpath", "-Xlinker", build,
+            "-o", build / "mac-offscreen", mac_src / "tests/release_rehearsal/mac_offscreen.swift",
+            timeout=120, log=log)
+    return build / "mac-offscreen"
+
+
+def rehearse_mac(harness):
+    progress("Hosting production Mac views offscreen against the rehearsal outputs")
+    output = run("/usr/bin/env", f"PANDA_REHEARSAL_INPUTS={ROOT / 'mac-inputs'}", f"PANDAEMON_HOME={HOME}",
+                 f"PANDAEMON_CLI={ROOT / 'no-live-cli'}", harness, timeout=60)
+    assert output.strip() == "Mac offscreen proof passed", output
+    return {"test": "mac_offscreen.swift", "result": "passed"}
+
+
 def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
 def main():
     signal.signal(signal.SIGTERM, interrupted)
+    harness = build_mac() if WITH_MAC else None
     builds = prepare()
     with (ROOT / "supervisor.log").open("w+") as log:
         sup = subprocess.Popen([BIN / "panda-supervisor", "--home", HOME,
@@ -409,6 +472,8 @@ def main():
         finally:
             # There is no service registration; stop only this private process group.
             stop_group(sup)
+        if harness is not None:
+            evidence["mac_offscreen"] = rehearse_mac(harness)
         print(json.dumps(evidence, indent=2, sort_keys=True))
 
 

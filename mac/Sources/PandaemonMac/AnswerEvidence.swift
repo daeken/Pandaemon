@@ -29,7 +29,7 @@ struct AnswerPayloadView: View {
     var body: some View {
         let trace = JSONSnapshot.fields(payload["trace"])
         VStack(alignment: .leading, spacing: 10) {
-            Text(JSONSnapshot.string(payload["answer"]) ?? "Answer recorded.").textSelection(.enabled)
+            BoardDisplayText(JSONSnapshot.string(payload["answer"]) ?? "Answer recorded.", selectable: true)
             if trace["version"] as? Int == 1 {
                 Divider()
                 Text("Citation trail").font(.headline)
@@ -58,9 +58,10 @@ struct AnswerPayloadView: View {
             Button { source = citation } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Label(role, systemImage: "arrow.up.right.square")
-                    Text(citation.address).font(.caption).foregroundColor(.secondary)
-                }
-            }.buttonStyle(.link)
+                    BoardDisplayText(citation.address, style: .caption1, color: .secondaryLabelColor)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.link).accessibilityLabel(Text(verbatim: "\(role), \(citation.address)"))
         }
     }
 }
