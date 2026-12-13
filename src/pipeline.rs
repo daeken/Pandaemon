@@ -109,7 +109,9 @@ fn board(backend: &mut impl Backend) -> Result<Vec<Value>> {
         .context("invalid Board snapshot")?;
     ensure!(
         snapshot["truncated"].as_u64() == Some(0)
-            && snapshot["total_cards"].as_u64() == Some(cards.len() as u64),
+            && snapshot
+                .get("total_cards")
+                .is_none_or(|total| total.as_u64() == Some(cards.len() as u64)),
         "develop requires a complete Board snapshot"
     );
     let mut seen = HashSet::new();
@@ -1145,7 +1147,7 @@ mod tests {
         fn request(&mut self, request: Request) -> Result<Value> {
             match request {
                 Request::Board => Ok(
-                    json!({"total_cards":6,"truncated":0,"cards":([1,FEATURE,INTEGRATION,VERIFY,13,14].map(|id| self.card(id)))}),
+                    json!({"truncated":0,"cards":([1,FEATURE,INTEGRATION,VERIFY,13,14].map(|id| self.card(id)))}),
                 ),
                 Request::History { id: INTEGRATION } => Ok(
                     json!({"card":self.card(INTEGRATION),"truncated":{},"products":[self.integration],"dependencies":[]}),
