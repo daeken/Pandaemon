@@ -1,8 +1,16 @@
 #!/bin/bash
 # Isolated integration test. Never calls the real launchctl.
 set -eu
+# Do not let the caller's Pandaemon home or test overrides redirect a test
+# operation into a live installation (or bypass the simulated launchctl).
+unset PANDAEMON_HOME PANDAEMON_PLUTIL DENY_DISABLED DENY_DOMAIN DENY_BOOTSTRAP NOT_RUNNING
+IS_CHILD=0
+if [ "$#" -gt 0 ]; then
+  [ "$#" -eq 1 ] && [ "$1" = --isolation-child ] || { echo 'Unexpected test argument' >&2; exit 1; }
+  IS_CHILD=1
+fi
 SCRIPTS=$(cd "$(dirname "$0")/.." && pwd -P)
-TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pandaemon-installer.XXXXXX")
+TEST_ROOT=$(mktemp -d /tmp/pandaemon-installer.XXXXXX)
 trap 'rm -rf "$TEST_ROOT"' EXIT
 export HOME="$TEST_ROOT/User & Example"
 export FAKE_STATE="$TEST_ROOT/launchctl-state"
@@ -64,4 +72,22 @@ CUSTOM_HOME="$TEST_ROOT/Custom & Home"
 if DENY_BOOTSTRAP=1 "$SCRIPTS/install.sh" --home "$CUSTOM_HOME" --binaries "$TEST_ROOT/build" >/dev/null 2>&1; then echo 'Denied registration was not reported' >&2; exit 1; fi
 [ -f "$PLIST" ] && [ -x "$CUSTOM_HOME/bin/panda" ]
 "$SCRIPTS/uninstall.sh" --home "$CUSTOM_HOME"
+# A caller may have a live PANDAEMON_HOME. Re-run with a disposable stand-in
+# and poisoned overrides, then verify its existing binaries were not touched.
+if [ "$IS_CHILD" -eq 0 ]; then
+  SENTINEL_HOME="$TEST_ROOT/inherited home"
+  mkdir -p "$SENTINEL_HOME/bin"
+  printf 'sentinel panda\n' > "$TEST_ROOT/panda.expected"
+  printf 'sentinel supervisor\n' > "$TEST_ROOT/supervisor.expected"
+  cp "$TEST_ROOT/panda.expected" "$SENTINEL_HOME/bin/panda"
+  cp "$TEST_ROOT/supervisor.expected" "$SENTINEL_HOME/bin/panda-supervisor"
+  chmod +x "$SENTINEL_HOME/bin/panda" "$SENTINEL_HOME/bin/panda-supervisor"
+  PANDAEMON_HOME="$SENTINEL_HOME" PANDAEMON_PLUTIL=/nonexistent/plutil \
+    DENY_DISABLED=1 DENY_DOMAIN=1 DENY_BOOTSTRAP=1 NOT_RUNNING=1 \
+    "$0" --isolation-child
+  cmp "$TEST_ROOT/panda.expected" "$SENTINEL_HOME/bin/panda"
+  cmp "$TEST_ROOT/supervisor.expected" "$SENTINEL_HOME/bin/panda-supervisor"
+  [ -x "$SENTINEL_HOME/bin/panda" ] && [ -x "$SENTINEL_HOME/bin/panda-supervisor" ]
+  [ ! -e "$SENTINEL_HOME/logs" ]
+fi
 printf 'Installer tests passed.\n'
