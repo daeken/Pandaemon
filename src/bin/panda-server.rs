@@ -1,0 +1,599 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use panda_board::{Attribution, Board, Card, Column, Dependency, Edit, Pause};
+use panda_transcript::{EventInput, Operation, OperationPhase, Transcript};
+use pandaemon::protocol::{Reply, Request, VERSION};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::{self, BufRead, Write},
+    path::Path,
+    sync::mpsc::{self, Sender},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_REPLY_BYTES: usize = 900_000;
+const MAX_HISTORY_BYTES: usize = 384_000;
+const MAX_HISTORY_ITEMS: usize = 24;
+
+fn limit_history(value: &mut Value) -> Result<()> {
+    let fields = [
+        "events",
+        "revisions",
+        "products",
+        "input_products",
+        "attempts",
+        "dependencies",
+    ];
+    let mut omitted = value["truncated"].as_object().cloned().unwrap_or_default();
+    for field in fields {
+        if let Some(items) = value[field].as_array_mut() {
+            let n = items.len().saturating_sub(MAX_HISTORY_ITEMS);
+            if n > 0 {
+                items.drain(..n);
+                let previous = omitted.get(field).and_then(Value::as_u64).unwrap_or(0);
+                omitted.insert(field.into(), json!(previous + n as u64));
+            }
+        }
+    }
+    while serde_json::to_vec(value)?.len() > MAX_HISTORY_BYTES {
+        let field = fields
+            .iter()
+            .copied()
+            .find(|field| value[*field].as_array().is_some_and(|a| !a.is_empty()));
+        let Some(field) = field else {
+            bail!("card evidence exceeds the response limit");
+        };
+        value[field].as_array_mut().unwrap().remove(0);
+        let n = omitted.get(field).and_then(Value::as_u64).unwrap_or(0) + 1;
+        omitted.insert(field.into(), json!(n));
+    }
+    value["truncated"] = Value::Object(omitted);
+    Ok(())
+}
+
+fn validate_text(value: &str, name: &str, max: usize) -> Result<()> {
+    ensure!(!value.trim().is_empty(), "{name} is required");
+    ensure!(value.len() <= max, "{name} exceeds {max} bytes");
+    Ok(())
+}
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)]
+    generation: u64,
+    #[arg(long)]
+    rehearse: bool,
+}
+
+struct Server {
+    board: Board,
+    generation: u64,
+    digest: String,
+    admitted: bool,
+    rehearse: bool,
+    rehearsed: bool,
+    tick: u64,
+    scheduler: Sender<Sender<u64>>,
+}
+
+fn card_value(card: &Card) -> Result<Value> {
+    let mut value = serde_json::to_value(card)?;
+    value["paused"] = json!(card.pause == Pause::Paused);
+    Ok(value)
+}
+
+fn now_seconds() -> Result<i64> {
+    Ok(i64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?)
+}
+
+fn parse_column(value: &str, allow_blocked: bool) -> Result<Column> {
+    match value.to_ascii_lowercase().as_str() {
+        "ideas" => Ok(Column::Ideas),
+        "backlog" => Ok(Column::Backlog),
+        "blocked" if allow_blocked => Ok(Column::Blocked),
+        _ => bail!("unsupported column: {value}"),
+    }
+}
+
+fn parse_pause(value: &str) -> Result<Pause> {
+    match value.to_ascii_lowercase().as_str() {
+        "inherit" => Ok(Pause::Inherit),
+        "paused" => Ok(Pause::Paused),
+        "normal" => Ok(Pause::Normal),
+        "high" => Ok(Pause::High),
+        _ => bail!("unsupported pause setting: {value}"),
+    }
+}
+
+impl Server {
+    fn require_admitted(&self) -> Result<()> {
+        ensure!(self.admitted, "server is not admitting edits");
+        Ok(())
+    }
+
+    fn board_card(&self, card: &Card, now: i64) -> Result<Value> {
+        let mut value = card_value(card)?;
+        value["blocked_descendants"] = json!(self.board.blocked_descendants(card.id)?);
+        value["reasons"] = json!(self.board.eligibility(card.id, now)?.reasons);
+        let metadata = pandaemon::runtime::metadata(card.id)?;
+        let destination = value.as_object_mut().context("card is not an object")?;
+        for (key, value) in metadata
+            .as_object()
+            .context("card metadata is not an object")?
+        {
+            destination
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        Ok(value)
+    }
+
+    fn transcript(&self, id: i64) -> Result<Transcript> {
+        self.board.get_card(id)?;
+        fs::create_dir_all("transcripts")?;
+        Transcript::open("transcripts", &id.to_string())
+    }
+
+    fn events(&self, id: i64) -> Result<Vec<panda_transcript::Event>> {
+        self.board.get_card(id)?;
+        let path = Path::new("transcripts")
+            .join(id.to_string())
+            .join("transcript.jsonl");
+        if path.exists() {
+            Ok(Transcript::open("transcripts", &id.to_string())?.events()?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn history(&self, id: i64) -> Result<Value> {
+        let card = self.board.get_card(id)?;
+        let attempts = self.board.attempts(id)?;
+        let products = self.board.products(id)?;
+        let mut pending: Vec<_> = attempts
+            .iter()
+            .flat_map(|attempt| attempt.inputs.iter().cloned())
+            .chain(
+                products
+                    .iter()
+                    .flat_map(|product| product.inputs.iter().cloned()),
+            )
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut input_products = Vec::new();
+        while let Some(input) = pending.pop() {
+            if !seen.insert((input.product_id, input.revision)) {
+                continue;
+            }
+            let product = self.board.get_product(input.product_id)?;
+            ensure!(
+                product.revision == input.revision,
+                "recorded input revision does not match its product"
+            );
+            pending.extend(product.inputs.iter().cloned());
+            input_products.push(product);
+        }
+        let mut result = json!({
+            "card": self.board_card(&card, now_seconds()?)?,
+            "events": self.events(id)?,
+            "revisions": self.board.history(id)?,
+            "products": products,
+            "input_products": input_products,
+            "attempts": attempts,
+            "dependencies": self.board.dependencies(id)?,
+        });
+        limit_history(&mut result)?;
+        Ok(result)
+    }
+
+    fn ask(&mut self, id: i64, message: String) -> Result<Value> {
+        self.require_admitted()?;
+        validate_text(&message, "question", 8192)?;
+        let mut evidence = self.history(id)?;
+        // Previous forks are not execution evidence and would recursively embed
+        // earlier answers. Preserve the original transcript and its event IDs.
+        let original: Vec<_> = self
+            .events(id)?
+            .into_iter()
+            .filter(|event| !event.input.conversation_id.starts_with("fork:"))
+            .collect();
+        if let Some(events) = evidence["events"].as_array_mut() {
+            events.retain(|event| {
+                !event["conversation_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("fork:")
+            });
+        }
+        let parent = original.last().map(|event| event.input.event_id.clone());
+        let transcript = self.transcript(id)?;
+        let events = transcript.events()?;
+        let mut number = events.len() + 1;
+        let (conversation, question_id, answer_id) = loop {
+            let conversation = format!("fork:{number}");
+            let question_id = format!("{conversation}:question");
+            let answer_id = format!("{conversation}:answer");
+            if !events.iter().any(|event| {
+                event.input.event_id == question_id || event.input.event_id == answer_id
+            }) {
+                break (conversation, question_id, answer_id);
+            }
+            number += 1;
+        };
+        let timestamp = format!("unix:{}", now_seconds()?);
+        let question = transcript.append(EventInput {
+            event_id: question_id.clone(),
+            timestamp: timestamp.clone(),
+            conversation_id: conversation.clone(),
+            parent_event_id: parent,
+            attempt_id: None,
+            actor: "human".into(),
+            kind: "message".into(),
+            operation: None,
+            payload: json!({"question": message}),
+            extra: BTreeMap::new(),
+        })?;
+        let answer = transcript.append(EventInput {
+            event_id: answer_id, timestamp, conversation_id: conversation,
+            parent_event_id: Some(question_id), attempt_id: None, actor: "system".into(), kind: "message".into(),
+            operation: None, payload: json!({"status":"pending", "answer":"A semantic answer requires an agent; the recorded evidence is available below.", "evidence":evidence}), extra: BTreeMap::new(),
+        })?;
+        Ok(json!({"question": question, "answer": answer}))
+    }
+
+    fn release_result(&mut self, card: i64, deployment: String, evidence: Value) -> Result<Value> {
+        self.require_admitted()?;
+        validate_text(&deployment, "deployment ID", 256)?;
+        ensure!(
+            serde_json::to_vec(&evidence)?.len() <= 128_000,
+            "release evidence exceeds the size limit"
+        );
+        let transcript = self.transcript(card)?;
+        let id = format!(
+            "release-result:{}",
+            hex::encode(Sha256::digest(deployment.as_bytes()))
+        );
+        let payload = json!({"deployment": deployment, "evidence": evidence});
+        let events = transcript.events()?;
+        if let Some(existing) = events.iter().find(|event| event.input.event_id == id) {
+            ensure!(
+                existing.input.kind == "release_result" && existing.input.payload == payload,
+                "deployment result conflicts with recorded evidence"
+            );
+            return Ok(serde_json::to_value(
+                transcript.append(existing.input.clone())?,
+            )?);
+        }
+        let event = transcript.append(EventInput {
+            event_id: id,
+            timestamp: format!("unix:{}", now_seconds()?),
+            conversation_id: "release".into(),
+            parent_event_id: None,
+            attempt_id: None,
+            actor: "supervisor".into(),
+            kind: "release_result".into(),
+            operation: None,
+            payload,
+            extra: BTreeMap::new(),
+        })?;
+        Ok(serde_json::to_value(event)?)
+    }
+
+    fn start(args: Args) -> Result<Self> {
+        let mut board = Board::open("board.sqlite")?;
+        match board.get_card(1) {
+            Ok(card) => ensure!(card.parent_id.is_none(), "card 1 is not a project"),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                ) =>
+            {
+                let root = board.create_project("Pandaemon", &Attribution::new("system"))?;
+                ensure!(root.id == 1, "built-in project did not receive card ID 1");
+            }
+            Err(e) => return Err(e).context("read built-in project"),
+        }
+        let digest = pandaemon::digest(&std::env::current_exe()?)?;
+        let (send, recv) = mpsc::channel::<Sender<u64>>();
+        thread::Builder::new()
+            .name("synthetic-scheduler".into())
+            .spawn(move || {
+                let mut tick = 0u64;
+                while let Ok(reply) = recv.recv() {
+                    let Some(next) = tick.checked_add(1) else {
+                        break;
+                    };
+                    tick = next;
+                    let _ = reply.send(tick);
+                }
+            })?;
+        Ok(Self {
+            board,
+            generation: args.generation,
+            digest,
+            admitted: false,
+            rehearse: args.rehearse,
+            rehearsed: false,
+            tick: 0,
+            scheduler: send,
+        })
+    }
+
+    fn probe(&mut self) -> Result<Reply> {
+        let root = self.board.get_card(1)?;
+        ensure!(root.parent_id.is_none(), "built-in project is not a root");
+        if self.rehearse && !self.rehearsed {
+            self.rehearsal()?;
+            self.rehearsed = true;
+        }
+        let (send, recv) = mpsc::channel();
+        self.scheduler
+            .send(send)
+            .context("synthetic scheduler is unavailable")?;
+        let tick = recv
+            .recv_timeout(Duration::from_secs(2))
+            .context("synthetic scheduler did not respond")?;
+        ensure!(tick > self.tick, "synthetic scheduler did not advance");
+        self.tick = tick;
+        Ok(Reply::Health {
+            sha256: self.digest.clone(),
+            generation: self.generation,
+            tick,
+            protocol: VERSION,
+        })
+    }
+
+    fn rehearsal(&mut self) -> Result<()> {
+        let actor = Attribution::new("rehearsal");
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        // A separate root ensures a copied production pause cannot affect this test.
+        let project = self.board.create_project("Rehearsal", &actor)?;
+        let prerequisite = self.board.create_card(
+            project.id,
+            "Synthetic prerequisite",
+            Column::Backlog,
+            &actor,
+        )?;
+        let dependent =
+            self.board
+                .create_card(project.id, "Synthetic dependent", Column::Backlog, &actor)?;
+        let dependent = self.board.edit_card(
+            dependent.id,
+            dependent.revision,
+            &Edit {
+                title: "Edited synthetic dependent".into(),
+                column: dependent.column,
+                pause: dependent.pause,
+                parent_id: dependent.parent_id,
+            },
+            &actor,
+        )?;
+        let dependent = self.board.add_dependency(
+            dependent.id,
+            dependent.revision,
+            Dependency::Completion(prerequisite.id),
+            &actor,
+        )?;
+        ensure!(
+            !self.board.eligibility(dependent.id, now)?.eligible,
+            "dependency did not block synthetic job"
+        );
+        let prerequisite_claim = self
+            .board
+            .claim(prerequisite.id, "rehearsal-worker", now, 100)?;
+        self.board.complete(&prerequisite_claim, now)?;
+        ensure!(
+            self.board.eligibility(dependent.id, now)?.eligible,
+            "completion did not wake synthetic job"
+        );
+        let claim = self
+            .board
+            .claim(dependent.id, "rehearsal-worker", now, 100)?;
+        self.board.complete(&claim, now)?;
+
+        fs::create_dir_all("transcripts")?;
+        let transcript = Transcript::open("transcripts", &dependent.id.to_string())?;
+        let event = |event_id: &str, kind: &str, phase| EventInput {
+            event_id: event_id.into(),
+            timestamp: format!("unix:{now}"),
+            conversation_id: "rehearsal".into(),
+            parent_event_id: None,
+            attempt_id: Some(format!("{}:{}", claim.card_id, claim.generation)),
+            actor: "rehearsal-worker".into(),
+            kind: kind.into(),
+            operation: Some(Operation {
+                id: "synthetic-tool".into(),
+                phase,
+            }),
+            payload: json!({"synthetic": true, "ok": true, "output": "synthetic tool completed"}),
+            extra: BTreeMap::new(),
+        };
+        transcript.append(event(
+            "synthetic-request",
+            "tool_request",
+            OperationPhase::Started,
+        ))?;
+        transcript.append(event(
+            "synthetic-result",
+            "tool_result",
+            OperationPhase::Finished,
+        ))?;
+        let reopened = Transcript::open("transcripts", &dependent.id.to_string())?;
+        ensure!(
+            reopened.events()?.len() == 2 && reopened.pending_operations()?.is_empty(),
+            "synthetic transcript did not persist"
+        );
+        Ok(())
+    }
+
+    fn handle(&mut self, request: Request) -> Result<Reply> {
+        match request {
+            Request::Probe => self.probe(),
+            Request::Admit => {
+                self.admitted = true;
+                Ok(Reply::Ok)
+            }
+            Request::Drain => {
+                self.admitted = false;
+                Ok(Reply::Ok)
+            }
+            Request::Show => Ok(Reply::Card(card_value(&self.board.get_card(1)?)?)),
+            Request::Board => {
+                let now = now_seconds()?;
+                let all = self.board.cards()?;
+                let mut cards = Vec::new();
+                let mut bytes = 0;
+                for card in &all {
+                    let item = self.board_card(card, now)?;
+                    let size = serde_json::to_vec(&item)?.len() + 1;
+                    ensure!(size < MAX_HISTORY_BYTES, "card exceeds the response limit");
+                    if bytes + size > MAX_HISTORY_BYTES {
+                        break;
+                    }
+                    bytes += size;
+                    cards.push(item);
+                }
+                let omitted = all.len() - cards.len();
+                Ok(Reply::Card(json!({"cards": cards, "truncated": omitted})))
+            }
+            Request::Add {
+                parent,
+                title,
+                actor,
+                column,
+            } => {
+                self.require_admitted()?;
+                validate_text(&title, "title", 4096)?;
+                validate_text(&actor, "actor", 256)?;
+                let column = parse_column(&column, false)?;
+                let card =
+                    self.board
+                        .create_card(parent, &title, column, &Attribution::new(actor))?;
+                Ok(Reply::Card(self.board_card(&card, now_seconds()?)?))
+            }
+            Request::Update {
+                id,
+                expected_revision,
+                title,
+                pause,
+                column,
+                actor,
+            } => {
+                self.require_admitted()?;
+                if let Some(title) = &title {
+                    validate_text(title, "title", 4096)?;
+                }
+                validate_text(&actor, "actor", 256)?;
+                let old = self.board.get_card(id)?;
+                let edit = Edit {
+                    title: title.unwrap_or(old.title),
+                    pause: pause
+                        .as_deref()
+                        .map(parse_pause)
+                        .transpose()?
+                        .unwrap_or(old.pause),
+                    column: column
+                        .as_deref()
+                        .map(|value| parse_column(value, true))
+                        .transpose()?
+                        .unwrap_or(old.column),
+                    parent_id: old.parent_id,
+                };
+                let card =
+                    self.board
+                        .edit_card(id, expected_revision, &edit, &Attribution::new(actor))?;
+                Ok(Reply::Card(self.board_card(&card, now_seconds()?)?))
+            }
+            Request::History { id } => Ok(Reply::Card(self.history(id)?)),
+            Request::Ask { id, message } => Ok(Reply::Card(self.ask(id, message)?)),
+            Request::Bootstrap => {
+                self.require_admitted()?;
+                ensure!(!self.rehearse, "bootstrap is unavailable during rehearsal");
+                Ok(Reply::Card(pandaemon::runtime::bootstrap(&mut self.board)?))
+            }
+            Request::Agent(payload) => {
+                self.require_admitted()?;
+                ensure!(!self.rehearse, "agents are unavailable during rehearsal");
+                Ok(Reply::Card(pandaemon::runtime::agent(
+                    &mut self.board,
+                    payload,
+                    self.generation,
+                )?))
+            }
+            Request::ReleaseResult {
+                card,
+                deployment,
+                evidence,
+            } => Ok(Reply::Card(
+                self.release_result(card, deployment, evidence)?,
+            )),
+            Request::Edit {
+                expected_revision,
+                title,
+                paused,
+                actor,
+            } => {
+                self.require_admitted()?;
+                validate_text(&title, "title", 4096)?;
+                validate_text(&actor, "actor", 256)?;
+                let old = self.board.get_card(1)?;
+                let card = self.board.edit_card(
+                    1,
+                    expected_revision,
+                    &Edit {
+                        title,
+                        column: old.column,
+                        pause: if paused { Pause::Paused } else { Pause::Normal },
+                        parent_id: old.parent_id,
+                    },
+                    &Attribution::new(actor),
+                )?;
+                Ok(Reply::Card(card_value(&card)?))
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::try_parse()?;
+    // The lock is acquired before opening any board or transcript state and
+    // remains held through shutdown, including while the input loop waits.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new("writer.lock"))?;
+    lock.try_lock()
+        .context("another server owns the writer lock")?;
+    let mut server = Server::start(args)?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let line = line.context("read request")?;
+        let reply = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => server
+                .handle(request)
+                .unwrap_or_else(|e| Reply::Error(format!("{e:#}"))),
+            Err(e) => Reply::Error(format!("invalid request: {e}")),
+        };
+        let mut bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() > MAX_REPLY_BYTES {
+            bytes = serde_json::to_vec(&Reply::Error("response exceeds the size limit".into()))?;
+        }
+        out.write_all(&bytes)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+    drop(server);
+    drop(lock);
+    Ok(())
+}

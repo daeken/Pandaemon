@@ -1,0 +1,133 @@
+import SwiftUI
+import Combine
+
+@main
+struct PandaemonApp: App {
+    @StateObject private var store = Store()
+    var body: some Scene {
+        WindowGroup { MainView().environmentObject(store).frame(minWidth: 850, minHeight: 560) }
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject private var store: Store
+    @State private var addVisible = false
+    @State private var statusVisible = false
+    private let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            if let error = store.error {
+                HStack(alignment: .top) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    Text(error).textSelection(.enabled)
+                    Spacer()
+                    Button("Dismiss") { store.error = nil }.buttonStyle(.plain)
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.1))
+            }
+            if store.loading { Spacer(); ProgressView("Loading board…"); Spacer() }
+            else if store.cards.isEmpty {
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundColor(.secondary)
+                    Text("No board available").font(.title3)
+                    Text("Start Pandaemon and refresh to see your projects.").foregroundColor(.secondary)
+                    HStack {
+                        Button("Refresh") { store.refresh() }
+                        Button("Bootstrap Pandaemon") { store.mutate(["bootstrap"]) }.disabled(store.busy)
+                    }
+                    Text("Bootstrap prepares the initial local board; deployment may take a moment.").font(.caption).foregroundColor(.secondary)
+                }
+                Spacer()
+            } else {
+                HStack(spacing: 0) {
+                    board
+                    if store.selected != nil {
+                        Divider()
+                        CardDetail().frame(width: 330)
+                    }
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear { store.refresh() }
+        .onReceive(timer) { _ in store.refresh() }
+        .sheet(isPresented: $addVisible) { if let id = store.currentID { AddCard(parent: id) } }
+        .sheet(isPresented: $statusVisible) { StatusView() }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "square.stack.3d.up.fill").foregroundColor(.accentColor)
+                Menu {
+                    ForEach(store.tree.children(of: nil)) { root in
+                        Button(root.title) { store.open(root.id) }
+                    }
+                } label: { Text("Pandaemon").font(.headline) }
+                .disabled(store.tree.children(of: nil).isEmpty)
+                Spacer()
+                if store.busy { ProgressView().controlSize(.small) }
+                Button { store.loadStatus(); statusVisible = true } label: { Label("Status", systemImage: "waveform.path.ecg") }
+                Button { store.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                Button { addVisible = true } label: { Label("Add card", systemImage: "plus") }.disabled(store.currentID == nil || store.busy)
+            }
+            HStack(spacing: 5) {
+                ForEach(store.tree.breadcrumb(store.currentID)) { card in
+                    if card.id != store.tree.breadcrumb(store.currentID).first?.id { Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary) }
+                    Button(card.title) { store.open(card.id) }.buttonStyle(.plain).foregroundColor(card.id == store.currentID ? .primary : .accentColor)
+                }
+                Spacer()
+                if let card = store.tree.card(store.currentID) {
+                    Button("Board details") { store.select(card.id) }.buttonStyle(.link)
+                    Text("\(store.tree.children(of: card.id).count) cards").foregroundColor(.secondary)
+                    if card.blockedDescendants > 0 { Label("\(card.blockedDescendants) blocked", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
+                }
+            }.font(.subheadline)
+        }.padding(16)
+    }
+
+    private var board: some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(BoardColumn.allCases, id: \.rawValue) { column in
+                    let children = store.tree.children(of: store.currentID).filter { $0.column == column.rawValue }
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack { Text(column.label).font(.headline); Spacer(); Text("\(children.count)").foregroundColor(.secondary) }
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(children) { card in CardTile(card: card) }
+                            }.padding(.bottom, 8)
+                        }
+                    }.padding(12).frame(width: 235).frame(maxHeight: .infinity, alignment: .top)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.75)).cornerRadius(12)
+                }
+            }.padding([.horizontal, .bottom], 16)
+        }
+    }
+}
+
+struct CardTile: View {
+    @EnvironmentObject private var store: Store
+    let card: Card
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { store.select(card.id) } label: {
+                Text(card.title).font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.plain)
+            HStack {
+                Text(card.kind).lineLimit(1)
+                Spacer()
+                if card.pause == "Paused" { Image(systemName: "pause.circle.fill").foregroundColor(.orange) }
+                if card.blockedDescendants > 0 { Label("\(card.blockedDescendants)", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
+            }.font(.caption).foregroundColor(.secondary)
+            HStack {
+                Text("\(store.tree.children(of: card.id).count) children").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("Open board") { store.open(card.id) }.buttonStyle(.link).font(.caption)
+            }
+        }.padding(12).background(Color(nsColor: .windowBackgroundColor)).cornerRadius(9)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(store.selectedID == card.id ? Color.accentColor : Color.clear, lineWidth: 2))
+    }
+}

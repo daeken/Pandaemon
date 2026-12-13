@@ -1,0 +1,396 @@
+//! One supervisor, one live writer. An interrupted deployment is never resumed
+//! partway through. Only the atomic promotion record makes a trial permanent.
+use crate::{
+    child::Server,
+    local,
+    protocol::{Reply, Request},
+    releases::{self, Journal, Outcome, Phase, Receipt, Release, change, lock_file},
+    snapshot,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::Write,
+    path::{Path, PathBuf},
+    thread::{self, sleep},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const POLL: Duration = Duration::from_millis(40);
+
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub readiness: Duration,
+    pub trial: Duration,
+    pub probe: Duration,
+}
+
+struct Supervisor {
+    home: PathBuf,
+    timing: Timing,
+    live: Option<Server>,
+    next_probe: Instant,
+    promote_after: Option<Instant>,
+}
+
+/// Only an advisory lock released by the actual server proves that the
+/// previous writer is gone. Never kill a PID read back from the journal.
+fn wait_for_writer(data: &Path, timeout: Duration) -> Result<()> {
+    let lock = lock_file(&data.join("writer.lock"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => sleep(POLL),
+            Err(e) => return Err(e).context("cannot establish exclusive writer ownership"),
+        }
+    }
+}
+
+fn diagnose(home: &Path, log: &str, reason: &str) {
+    eprintln!("{reason}");
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join(log))
+    {
+        let _ = writeln!(f, "{reason}");
+        let _ = f.sync_all();
+    }
+}
+
+fn reconcile(j: &mut Journal) -> Option<(String, String)> {
+    let mut failure = None;
+    if let Some(receipt) = j.pending()
+        && receipt.outcome == Outcome::Pending
+    {
+        let reason = format!("supervisor interrupted during {:?}", j.phase);
+        failure = Some((receipt.log.clone(), reason.clone()));
+        j.reject(reason, true);
+    }
+    j.pid = None;
+    if j.phase != Phase::Recovery {
+        j.phase = Phase::Idle;
+    }
+    failure
+}
+
+pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
+    ensure!(
+        !timing.probe.is_zero() && !timing.readiness.is_zero() && !timing.trial.is_zero(),
+        "durations must be positive"
+    );
+    let owner = lock_file(&home.join("supervisor.lock"))?;
+    owner.try_lock().context("supervisor already running")?;
+    for dir in ["data", "logs", "clients", "backups"] {
+        fs::create_dir_all(home.join(dir))?;
+    }
+    if let Some((log, reason)) = change(&home, |j| Ok(reconcile(j)))? {
+        diagnose(&home, &log, &reason);
+    }
+    let mut supervisor = Supervisor {
+        home,
+        timing,
+        live: None,
+        next_probe: Instant::now(),
+        promote_after: None,
+    };
+    supervisor.resume()?;
+    loop {
+        let state = releases::read(&supervisor.home)?;
+        if let Some(receipt) = state.pending()
+            && receipt.outcome == Outcome::Queued
+        {
+            supervisor.deploy(&state, receipt)?;
+            continue;
+        }
+
+        if let Err(err) = supervisor.service(&state) {
+            supervisor.live = None;
+            supervisor.promote_after = None;
+            let reason = format!("{:#}", err);
+            if state.phase == Phase::Trial {
+                supervisor.failed_trial(
+                    state.pending().context("missing trial receipt")?,
+                    reason,
+                    true,
+                )?;
+            } else {
+                supervisor.crash(reason)?;
+                supervisor.resume()?;
+            }
+        }
+        sleep(POLL.min(timing.probe));
+    }
+}
+
+impl Supervisor {
+    fn service(&mut self, state: &Journal) -> Result<()> {
+        if let Some(server) = self.live.as_mut() {
+            server.check_exit()?;
+            if state.phase == Phase::Running {
+                for receipt in state.deployments.values() {
+                    let Some(card) = receipt.card.as_deref().and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if state.imported.contains(&receipt.id)
+                        || !matches!(receipt.outcome, Outcome::Confirmed | Outcome::Failed)
+                    {
+                        continue;
+                    }
+                    let result = server.exchange(
+                        Request::ReleaseResult {
+                            card,
+                            deployment: receipt.id.clone(),
+                            evidence: serde_json::to_value(receipt)?,
+                        },
+                        self.timing.readiness,
+                    )?;
+                    // A missing or mistyped card cannot bring down the scheduler.
+                    if let Reply::Error(reason) = result {
+                        diagnose(
+                            &self.home,
+                            &receipt.log,
+                            &format!("release result import: {reason}"),
+                        );
+                    }
+                    change(&self.home, |j| {
+                        j.imported.insert(receipt.id.clone());
+                        Ok(())
+                    })?;
+                }
+            }
+            if Instant::now() >= self.next_probe {
+                // One outstanding probe at a time. A silent process gets three
+                // intervals in total; stale tick replies also count as misses.
+                let deadline = Instant::now() + self.timing.probe * 3;
+                for miss in 1..=3 {
+                    let budget = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!budget.is_zero(), "scheduler probe deadline exceeded");
+                    if server.probe(budget)? {
+                        break;
+                    }
+                    ensure!(miss < 3, "scheduler failed to advance for three probes");
+                    sleep(self.timing.probe);
+                }
+                self.next_probe = Instant::now() + self.timing.probe;
+                if let Some(end) = self.promote_after
+                    && Instant::now() >= end
+                {
+                    server.check_exit()?;
+                    change(&self.home, |j| {
+                        ensure!(j.phase == Phase::Trial, "not a live trial");
+                        let id = j.pending.take().context("missing trial")?;
+                        let receipt = j.deployments.get_mut(&id).context("missing receipt")?;
+                        receipt.outcome = Outcome::Confirmed;
+                        j.rejected.remove(&receipt.release.sha256);
+                        j.fallback = j.confirmed.replace(receipt.release.clone()).filter(|old| {
+                            old.sha256 != receipt.release.sha256
+                                && !j.rejected.contains(&old.sha256)
+                        });
+                        j.phase = Phase::Running;
+                        j.last_error = None;
+                        j.crashes.clear();
+                        Ok(())
+                    })?;
+                    self.promote_after = None;
+                    return Ok(());
+                }
+            }
+        }
+        local::serve(
+            &self.home,
+            self.live.as_mut(),
+            state.generation,
+            self.timing.readiness,
+        )
+    }
+
+    fn activate(&mut self, release: &Release, log: &Path, trial: bool) -> Result<()> {
+        let data = self.home.join("data");
+        let generation = change(&self.home, |j| {
+            j.phase = if trial {
+                Phase::StartingTrial
+            } else {
+                Phase::Starting
+            };
+            j.pid = None;
+            j.generation = j.generation.checked_add(1).context("generation overflow")?;
+            Ok(j.generation)
+        })?;
+        let mut server = Server::launch(&self.home, &data, release, log, generation, false)?;
+        ensure!(
+            server.probe(self.timing.readiness)?,
+            "no scheduler progress at startup"
+        );
+        change(&self.home, |j| {
+            j.pid = Some(server.pid());
+            j.phase = if trial { Phase::Trial } else { Phase::Running };
+            Ok(())
+        })?;
+        server.control(Request::Admit, self.timing.readiness)?;
+        self.next_probe = Instant::now() + self.timing.probe;
+        self.promote_after = trial.then(|| Instant::now() + self.timing.trial);
+        self.live = Some(server);
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        while self.live.is_none() {
+            let state = releases::read(&self.home)?;
+            if state.phase == Phase::Recovery {
+                return Ok(());
+            }
+            let Some(release) = state.confirmed else {
+                return Ok(());
+            };
+            if let Err(e) = wait_for_writer(&self.home.join("data"), self.timing.readiness) {
+                return self.recovery(format!("ownership uncertain: {e:#}"));
+            }
+            if let Err(e) = self.activate(&release, &self.home.join("logs/server.log"), false) {
+                self.crash(format!("confirmed launch failed: {e:#}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recovery(&self, reason: String) -> Result<()> {
+        diagnose(&self.home, "logs/server.log", &reason);
+        change(&self.home, |j| {
+            if j.pending.is_some() {
+                j.reject(reason.clone(), false);
+            }
+            j.pid = None;
+            j.phase = Phase::Recovery;
+            j.last_error = Some(reason);
+            Ok(())
+        })
+    }
+
+    fn crash(&self, reason: String) -> Result<()> {
+        diagnose(&self.home, "logs/server.log", &reason);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let count = change(&self.home, |j| {
+            j.pid = None;
+            j.phase = Phase::Idle;
+            j.last_error = Some(reason);
+            j.crashes.retain(|t| now.saturating_sub(*t) < 300);
+            j.crashes.push(now);
+            let count = j.crashes.len();
+            if count >= 3 {
+                let failed = j.confirmed.as_ref().context("missing confirmed release")?;
+                j.rejected.insert(failed.sha256.clone());
+                // Consume the fallback before trying it. A second failure must
+                // not cause an endless alternation, even after another login.
+                if let Some(previous) = j.fallback.take() {
+                    j.confirmed = Some(previous);
+                    j.crashes.clear();
+                } else {
+                    j.phase = Phase::Recovery;
+                }
+            }
+            Ok(count)
+        })?;
+        sleep(Duration::from_millis(100 * count.min(3) as u64));
+        Ok(())
+    }
+
+    fn deploy(&mut self, state: &Journal, receipt: &Receipt) -> Result<()> {
+        let log = self.home.join(&receipt.log);
+        change(&self.home, |j| {
+            j.deployments
+                .get_mut(&receipt.id)
+                .context("missing receipt")?
+                .outcome = Outcome::Pending;
+            j.phase = Phase::Rehearsing;
+            Ok(())
+        })?;
+        if self.live.is_none()
+            && let Err(e) = wait_for_writer(&self.home.join("data"), self.timing.readiness)
+        {
+            return self.recovery(format!("ownership uncertain: {e:#}"));
+        }
+        if let Err(e) = self.rehearse(state, receipt, &log) {
+            return self.failed_trial(receipt, format!("rehearsal failed: {e:#}"), true);
+        }
+        if let Err(e) = self.prepare(receipt) {
+            return self.failed_trial(receipt, format!("preparation failed: {e:#}"), false);
+        }
+        if let Err(e) = wait_for_writer(&self.home.join("data"), self.timing.readiness) {
+            return self.recovery(format!("ownership uncertain: {e:#}"));
+        }
+        if let Err(e) = self.activate(&receipt.release, &log, true) {
+            return self.failed_trial(receipt, format!("trial startup failed: {e:#}"), true);
+        }
+        Ok(())
+    }
+
+    fn rehearse(&mut self, state: &Journal, receipt: &Receipt, log: &Path) -> Result<()> {
+        let scratch = tempfile::tempdir_in(&self.home)?;
+        let data = self.home.join("data");
+
+        snapshot::capture(&data, scratch.path())?;
+        let home = &self.home;
+        let timeout = self.timing.readiness;
+        // The old server must also be able to use state after the new build
+        // has made representative writes to the same disposable copy.
+        thread::scope(|scope| {
+            let check = scope.spawn(|| -> Result<()> {
+                for build in std::iter::once(&receipt.release).chain(state.confirmed.as_ref()) {
+                    let mut test = Server::launch(home, scratch.path(), build, log, 0, true)?;
+                    ensure!(
+                        test.probe(timeout)? && test.probe(timeout)?,
+                        "scheduler stalled in rehearsal"
+                    );
+                }
+                Ok(())
+            });
+            while !check.is_finished() {
+                local::serve(home, self.live.as_mut(), state.generation, timeout)?;
+                sleep(Duration::from_millis(10));
+            }
+            check
+                .join()
+                .map_err(|_| anyhow::anyhow!("rehearsal thread failed"))?
+        })
+    }
+
+    fn prepare(&mut self, receipt: &Receipt) -> Result<()> {
+        change(&self.home, |j| {
+            j.phase = Phase::Draining;
+            Ok(())
+        })?;
+        if let Some(mut server) = self.live.take() {
+            server.control(Request::Drain, self.timing.readiness)?;
+            change(&self.home, |j| {
+                j.phase = Phase::Preparing;
+                Ok(())
+            })?;
+            let backups = self.home.join("backups");
+            let tmp = tempfile::tempdir_in(&backups)?;
+            snapshot::capture(&self.home.join("data"), tmp.path())?;
+            fs::rename(tmp.path(), backups.join(&receipt.id))?;
+            File::open(backups)?.sync_all()?;
+            drop(server);
+        }
+        Ok(())
+    }
+
+    fn failed_trial(&mut self, receipt: &Receipt, reason: String, quarantine: bool) -> Result<()> {
+        diagnose(&self.home, &receipt.log, &reason);
+        change(&self.home, |j| {
+            j.reject(reason, quarantine);
+            j.phase = if self.live.is_some() {
+                Phase::Running
+            } else {
+                Phase::Idle
+            };
+            j.pid = self.live.as_ref().map(Server::pid);
+            Ok(())
+        })?;
+        // In particular, do not restore the pre-trial snapshot here. A live
+        // trial may already have acknowledged edits to the current database.
+        self.resume()
+    }
+}

@@ -1,0 +1,6 @@
+/target/
+.DS_Store
+
+/.pandaemon/
+/mac/.build/
+/mac/.swiftpm/

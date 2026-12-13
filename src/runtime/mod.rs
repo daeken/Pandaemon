@@ -1,0 +1,365 @@
+//! Attempt-scoped local dispatch. A session is a bearer capability returned to
+//! the worker once. Only its digest is stored. No caller-supplied card, worker,
+//! model or generation participates in authorization after the claim.
+mod plan;
+
+use anyhow::{Context, Result, bail, ensure};
+use panda_board::{Attribution, Board, Claim, Column, Edit, Pause};
+use panda_skills::Resolved;
+use panda_transcript::{EventInput, Transcript};
+use plan::Job;
+pub use plan::bootstrap;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Read,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const TTL: i64 = 600;
+
+fn database() -> Result<Connection> {
+    let db = Connection::open("board.sqlite")?;
+    db.execute_batch(
+        "PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS runtime_meta(
+            card_id INTEGER PRIMARY KEY, job_key TEXT UNIQUE NOT NULL, job TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS runtime_sessions(
+            digest TEXT PRIMARY KEY, card_id INTEGER NOT NULL, activation INTEGER NOT NULL,
+            lease TEXT NOT NULL, snapshot TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS runtime_queue(
+            card_id INTEGER PRIMARY KEY, retry_at INTEGER NOT NULL, reason TEXT NOT NULL
+        );",
+    )?;
+    Ok(db)
+}
+
+fn job(db: &Connection, id: i64) -> Result<Job> {
+    let encoded: Option<String> = db
+        .query_row(
+            "SELECT job FROM runtime_meta WHERE card_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match encoded {
+        Some(s) => Ok(serde_json::from_str(&s)?),
+        None => Ok(Job {
+            key: format!("card-{id}"),
+            kind: if id == 1 { "project" } else { "implementation" }.into(),
+            description: if id == 1 {
+                "Built-in Pandaemon development board"
+            } else {
+                "Use the current written card requirements."
+            }
+            .into(),
+            output: "implementation".into(),
+        }),
+    }
+}
+
+pub fn metadata(id: i64) -> Result<Value> {
+    let db = database()?;
+    let mut value = serde_json::to_value(job(&db, id)?)?;
+    if let Some((retry, reason)) = db
+        .query_row(
+            "SELECT retry_at,reason FROM runtime_queue WHERE card_id=?1",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        value["waiting"] = json!({"reason":reason, "retry_at":retry});
+    }
+    Ok(value)
+}
+
+fn transcript(id: i64) -> Result<Transcript> {
+    fs::create_dir_all("transcripts")?;
+    Transcript::open("transcripts", &id.to_string())
+}
+
+fn event(claim: &Claim, kind: &str, payload: Value, now: i64) -> Result<()> {
+    let attempt = format!("{}:{}", claim.card_id, claim.generation);
+    transcript(claim.card_id)?.append(EventInput {
+        event_id: format!("run:{attempt}:{kind}"),
+        timestamp: format!("unix:{now}"),
+        conversation_id: "execution".into(),
+        parent_event_id: None,
+        attempt_id: Some(attempt),
+        actor: claim.worker.clone(),
+        kind: kind.into(),
+        operation: None,
+        payload,
+        extra: Default::default(),
+    })?;
+    Ok(())
+}
+
+fn digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn available(board: &Board, id: i64) -> Result<bool> {
+    let mut next = Some(id);
+    while let Some(card_id) = next {
+        let card = board.get_card(card_id)?;
+        if card.pause == Pause::Paused {
+            return Ok(false);
+        }
+        next = card.parent_id;
+    }
+    Ok(true)
+}
+
+fn claim(
+    board: &mut Board,
+    db: &Connection,
+    msg: &Value,
+    activation: u64,
+    now: i64,
+) -> Result<Value> {
+    let worker = msg["worker"].as_str().context("worker is required")?;
+    ensure!(
+        worker.len() <= 128 && !worker.trim().is_empty(),
+        "invalid worker"
+    );
+    let requested = msg["card"].as_i64();
+    let cards = board.eligible_cards(now)?;
+    for card in cards {
+        if requested.is_some_and(|id| id != card.id) {
+            continue;
+        }
+        let task = job(db, card.id)?;
+        if task.kind == "project" || (task.kind == "release" && requested.is_none()) {
+            continue;
+        }
+        let retry_at = db
+            .query_row(
+                "SELECT retry_at FROM runtime_queue WHERE card_id=?1",
+                [card.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if retry_at.is_some_and(|t| t > now) && requested.is_none() {
+            continue;
+        }
+        let skill = panda_skills::builtin(&format!("system/{}", task.kind))?;
+        let mut entropy = [0u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+        let session = hex::encode(entropy);
+        let lease = board.claim(card.id, worker, now, TTL)?;
+        let assignment = (|| -> Result<Value> {
+            let mut inputs = Vec::new();
+            for input in &lease.inputs {
+                let product = board.get_product(input.product_id)?;
+                ensure!(
+                    product.revision == input.revision,
+                    "input revision mismatch"
+                );
+                inputs.push(product);
+            }
+            let mut context: Vec<_> = transcript(card.id)?
+                .events()?
+                .into_iter()
+                .rev()
+                .filter(|e| e.input.conversation_id == "execution")
+                .take(6)
+                .collect();
+            context.reverse();
+            let snapshot = json!({"skill":skill, "job":task, "card":card, "inputs":inputs,
+                "model":"gpt-6.1-terra","effort":"xhigh","generation":lease.generation});
+            db.execute("DELETE FROM runtime_sessions WHERE card_id=?1", [card.id])?;
+            db.execute(
+                "INSERT INTO runtime_sessions VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    digest(&session),
+                    card.id,
+                    i64::try_from(activation)?,
+                    serde_json::to_string(&lease)?,
+                    snapshot.to_string()
+                ],
+            )?;
+            db.execute("DELETE FROM runtime_queue WHERE card_id=?1", [card.id])?;
+            event(&lease, "assignment", snapshot.clone(), now)?;
+            let mut response = snapshot;
+            response["session"] = session.into();
+            response["context"] = serde_json::to_value(context)?;
+            ensure!(
+                serde_json::to_vec(&response)?.len() < 800_000,
+                "assignment exceeds local transport capacity"
+            );
+            Ok(response)
+        })();
+        if assignment.is_err() {
+            board.relinquish(&lease, now)?;
+        }
+        return assignment;
+    }
+    Ok(Value::Null)
+}
+
+fn finish(
+    board: &mut Board,
+    lease: &Claim,
+    snapshot: &Value,
+    mut result: Value,
+    now: i64,
+) -> Result<Value> {
+    let job: Job = serde_json::from_value(snapshot["job"].clone())?;
+    let skill: Resolved = serde_json::from_value(snapshot["skill"].clone())?;
+    let summary = result["summary"]
+        .as_str()
+        .context("result needs a summary")?;
+    ensure!(
+        !summary.trim().is_empty() && summary.len() <= 32768 && result.to_string().len() <= 65536,
+        "empty or oversized result"
+    );
+    let verdict = result["verdict"].as_str().unwrap_or("delivered");
+    let mut output = job.output.as_str();
+    let commit = result["commit"].as_str().unwrap_or_default();
+    if matches!(
+        job.kind.as_str(),
+        "implementation" | "integration" | "verification" | "release"
+    ) {
+        ensure!(
+            matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit()),
+            "a full Git commit is required"
+        );
+    }
+    if matches!(job.kind.as_str(), "verification" | "release") {
+        let integrated = snapshot["inputs"]
+            .as_array()
+            .context("missing inputs")?
+            .iter()
+            .find(|v| v["name"] == "integrated-revision")
+            .context("missing integrated revision")?;
+        let expected: Value =
+            serde_json::from_str(integrated["payload"].as_str().context("missing commit")?)?;
+        ensure!(
+            expected["commit"] == commit,
+            "evidence does not match integrated commit"
+        );
+    }
+    match job.key.as_str() {
+        "challenge" => ensure!(
+            verdict == "changes_requested",
+            "this exercise requires a revision request"
+        ),
+        "approval" if verdict == "changes_requested" => output = "review",
+        "approval" => ensure!(
+            verdict == "approved",
+            "review requires approved or changes_requested"
+        ),
+        "verify" if verdict == "failed" => output = "failed-verification",
+        "verify" => ensure!(
+            verdict == "passed",
+            "verification requires passed or failed"
+        ),
+        "plan" => result["created_cards"] = json!(plan::materialize(board, lease.card_id)?),
+        _ => {}
+    }
+    let criteria = serde_json::to_string(&skill)?;
+    let product = board.finish(
+        lease,
+        output,
+        &job.kind,
+        &result.to_string(),
+        &criteria,
+        now,
+    )?;
+    event(
+        lease,
+        "delivery",
+        json!({"id":product.id,"revision":product.revision,"name":product.name,"result":result}),
+        now,
+    )?;
+    Ok(serde_json::to_value(product)?)
+}
+
+/// Called only by the admitted process holding the data-directory writer lock.
+/// The local human control plane may issue a session, while nested tools can
+/// only use the narrowly scoped operations below.
+pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let db = database()?;
+    let op = msg["op"].as_str().context("operation required")?;
+    if op == "claim" {
+        return claim(board, &db, &msg, activation, now);
+    }
+    let key = digest(msg["session"].as_str().context("session required")?);
+    let (lease, snapshot): (String, String) = db
+        .query_row(
+            "SELECT lease,snapshot FROM runtime_sessions WHERE digest=?1 AND activation=?2",
+            params![key, i64::try_from(activation)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .context("unknown or fenced session")?;
+    let lease: Claim = serde_json::from_str(&lease)?;
+    let snapshot: Value = serde_json::from_str(&snapshot)?;
+    let card = board.get_card(lease.card_id)?;
+    if op == "release" {
+        let reason = msg["reason"].as_str().unwrap_or("waiting for worker");
+        ensure!(reason.len() <= 1024, "oversized waiting reason");
+        board.relinquish(&lease, now)?;
+        if msg["blocked"] == true && card.column == Column::InProgress {
+            let mut actor = Attribution::new(&lease.worker);
+            actor.reason = Some(reason.into());
+            board.edit_card(
+                card.id,
+                card.revision,
+                &Edit {
+                    title: card.title,
+                    column: Column::Blocked,
+                    pause: card.pause,
+                    parent_id: card.parent_id,
+                },
+                &actor,
+            )?;
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO runtime_queue VALUES(?1,?2,?3)",
+            params![card.id, now + 60, reason],
+        )?;
+        db.execute("DELETE FROM runtime_sessions WHERE digest=?1", [key])?;
+        event(&lease, "waiting", json!({"reason":reason}), now)?;
+        return Ok(json!({"waiting":reason}));
+    }
+    ensure!(
+        available(board, card.id)?,
+        "paused; suspend at this boundary"
+    );
+    // Re-check the live board revision, generation and expiry on every call,
+    // not just when the server originally issued the session.
+    let current = board.heartbeat(&lease, now, TTL, op == "deliver")?;
+    match op {
+        "heartbeat" => Ok(json!({"expires_at":current.expires_at})),
+        "tool_search" => Ok(json!([
+            {"name":"assignment","description":"Read your pinned assignment and inputs","parameters":{"type":"object","additionalProperties":false}},
+            {"name":"card","description":"Read your current written requirements","parameters":{"type":"object","additionalProperties":false}}
+        ])),
+        "call_tool" => {
+            ensure!(
+                msg["args"].is_null() || msg["args"] == json!({}),
+                "this tool takes no parameters"
+            );
+            match msg["name"].as_str() {
+                Some("assignment") => Ok(snapshot),
+                Some("card") => Ok(serde_json::to_value(card)?),
+                _ => bail!("tool unavailable to this session"),
+            }
+        }
+        "deliver" => {
+            let value = finish(board, &lease, &snapshot, msg["result"].clone(), now)?;
+            db.execute("DELETE FROM runtime_sessions WHERE digest=?1", [key])?;
+            Ok(value)
+        }
+        _ => bail!("unknown operation"),
+    }
+}

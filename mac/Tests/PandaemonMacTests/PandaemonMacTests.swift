@@ -1,0 +1,49 @@
+import XCTest
+@testable import PandaemonMac
+
+final class PandaemonMacTests: XCTestCase {
+    let sample = """
+    {"cards":[{"id":1,"parent_id":null,"title":"Pandaemon","column":"Backlog","pause":"Normal","revision":1,"blocked_descendants":2,"reasons":[],"kind":"project","description":"Root"},{"id":2,"parent_id":1,"title":"Work","column":"Ideas","pause":"Inherit","revision":3,"blocked_descendants":0,"reasons":["waiting"],"kind":"task","description":""}]}
+    """
+
+    func testBoardDecodingAndNavigation() throws {
+        let board = try JSONDecoder().decode(Board.self, from: Data(sample.utf8))
+        let tree = BoardTree(cards: board.cards)
+        XCTAssertEqual(tree.children(of: 1).map(\.id), [2])
+        XCTAssertEqual(tree.breadcrumb(2).map(\.title), ["Pandaemon", "Work"])
+        XCTAssertEqual(tree.card(1)?.blockedDescendants, 2)
+        XCTAssertEqual(tree.card(2)?.reasons, ["waiting"])
+    }
+
+    func testCLIUsesArgumentsWithoutShellAndForwardsHome() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = root.appendingPathComponent("panda")
+        try "#!/bin/sh\nprintf '%s\\n' \"$PANDAEMON_HOME\" \"$@\"\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let cli = CLI(environment: ["PANDAEMON_CLI": script.path, "PANDAEMON_HOME": "/tmp/My Home"])
+        let output = String(decoding: try cli.run(["ask", "7", "--message", "hello; echo unsafe"]), as: UTF8.self)
+        XCTAssertEqual(output, "/tmp/My Home\nask\n7\n--message\nhello; echo unsafe\n")
+    }
+
+    func testOlderBoardDefaultsOptionalPresentationFields() throws {
+        let old = #"{"cards":[{"id":1,"parent_id":null,"title":"Old project"}]}"#
+        let card = try JSONDecoder().decode(Board.self, from: Data(old.utf8)).cards[0]
+        XCTAssertEqual(card.kind, "card")
+        XCTAssertEqual(card.blockedDescendants, 0)
+        XCTAssertEqual(card.pause, "Normal")
+    }
+
+    func testHistorySnapshotToleratesUnknownAndMissingFields() {
+        let snapshot = JSONSnapshot(#"{"events":[{"actor":"Sera","payload":{"question":"Why?"}}],"extra":true}"#)
+        XCTAssertEqual(snapshot.array("events").count, 1)
+        XCTAssertTrue(snapshot.array("products").isEmpty)
+        XCTAssertEqual(JSONSnapshot.string(snapshot.array("events")[0]["actor"]), "Sera")
+    }
+
+    func testRejectsRelativeExecutable() {
+        let cli = CLI(environment: ["PANDAEMON_CLI": "relative/panda"])
+        XCTAssertThrowsError(try cli.run(["board"]))
+    }
+}
