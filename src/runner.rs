@@ -356,9 +356,8 @@ pub fn run(
     home: &Path,
     repo: &Path,
     base: &str,
-    codex: &Path,
+    codex: Option<&Path>,
     once: bool,
-    marten: Option<&Path>,
     self_deploy: bool,
 ) -> Result<()> {
     ensure!(
@@ -372,6 +371,17 @@ pub fn run(
         while finished_rx.try_recv().is_ok() {
             active = active.saturating_sub(1);
         }
+        if codex.is_none() && crate::auth::refresh(home).is_err() {
+            if once && active == 0 {
+                anyhow::bail!("OpenAI unavailable; check Pandaemon Settings before running work");
+            }
+            if !waiting_announced {
+                eprintln!("worker waiting for OpenAI; check Pandaemon Settings");
+                waiting_announced = true;
+            }
+            thread::sleep(std::time::Duration::from_secs(15));
+            continue;
+        }
         match local::board(
             home,
             Request::Agent(json!({"op":"claim","worker":"terra-local"})),
@@ -379,6 +389,19 @@ pub fn run(
             Ok(claim) if !claim.is_null() => {
                 waiting_announced = false;
                 let release_home = home.to_path_buf();
+                // Native file tools cannot run a test suite. Do not ask a model
+                // to certify unexecuted tests or create an execution marker.
+                if codex.is_none() && claim["job"]["kind"] == "verification" {
+                    let reason = "Native verification cannot execute tests. Verify the exact integration revision with an external worker before release.";
+                    local::board(
+                        home,
+                        Request::Agent(json!({
+                            "op":"release", "session":claim["session"], "blocked":true, "reason":reason
+                        })),
+                    )?;
+                    eprintln!("{reason}");
+                    continue;
+                }
                 let release_session = claim
                     .get("session")
                     .and_then(Value::as_str)
@@ -386,27 +409,17 @@ pub fn run(
                 let home = home.to_path_buf();
                 let repo = repo.to_path_buf();
                 let base = base.to_owned();
-                let codex = codex.to_path_buf();
-                let direct = marten
-                    .filter(|_| {
-                        matches!(
-                            claim["job"]["kind"].as_str(),
-                            Some("planning" | "specification" | "revision" | "review")
-                        )
-                    })
-                    .map(Path::to_owned);
+                let codex = codex.map(Path::to_owned);
                 let done = finished_tx.clone();
                 let spawn = thread::Builder::new().name("panda-job".into()).spawn(move || {
                     let session = claim.get("session").and_then(Value::as_str).map(str::to_owned);
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut send = |payload| local::board(&home, Request::Agent(payload));
                         let mut invoke = |path: &Path, prompt: &str, writable, heartbeat: &mut dyn FnMut() -> Result<()>| {
-                            if let Some(secrets) = &direct {
-                                heartbeat()?;
-                                let reply = crate::marten::request(secrets, "openai", &json!({"prompt":prompt}))?;
-                                return Ok(reply["text"].as_str().context("missing response text")?.to_string());
+                            if let Some(cli) = &codex {
+                                return crate::provider::invoke(cli, path, prompt, writable, heartbeat);
                             }
-                            crate::provider::invoke(&codex, path, prompt, writable, heartbeat)
+                            crate::native::invoke(&crate::auth::secrets(&home), path, prompt, writable, heartbeat)
                         };
                         process_claim(&home, &repo, &base, claim, &mut invoke, &mut send)
                     }));

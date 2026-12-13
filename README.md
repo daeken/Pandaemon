@@ -41,7 +41,7 @@ This creates a parent and planning card. The planning result creates a specifica
 
 ## Connect a model and open the Mac client
 
-Run `./scripts/openai.sh status` to see the login that the default worker will use. Look for `Logged in using ChatGPT`. If needed, run `./scripts/openai.sh login` in an interactive terminal and complete the official device authorization on your phone. Keep the code in that terminal. This changes the ordinary Codex CLI login. It leaves Marten's credentials alone. The worker also needs network access and a writable Codex home.
+Open **Pandaemon → Settings** (⌘,) and sign in with ChatGPT. Finish authorization in a browser on the same Mac: the callback uses loopback and PKCE. Pandaemon manages its own credentials, not the Codex CLI or Marten login. Settings also lets you save and remove optional Jev and DeepSeek keys. `./scripts/dev.sh providers` reports local readiness, not network access or provider acceptance. Use a matching build of the app and CLI: `dev.sh start` does not replace existing installed binaries.
 
 `./scripts/dev.sh app` starts the development host and opens the installed development client, building from SwiftPM if absent. To package a standalone app for a running development host, run the following from the checkout. Choose a new output path if that destination already exists.
 
@@ -63,14 +63,14 @@ Point the worker at a Git repository containing the intended base commit. Uncomm
 
 ```sh
 ./scripts/dev.sh providers
-./scripts/dev.sh run --repo "$PWD/.pandaemon/source" --marten-text --once
+./scripts/dev.sh run --repo "$PWD/.pandaemon/source" --once
 ```
 
 Omit `--once` to keep polling. The worker can dispatch independent eligible cards concurrently. Pauses are checked at claim and heartbeat boundaries. The runner is a separate process from the server and must be running for autonomous dispatch. Review waiting reasons and retained work before clearing any interrupted operation. A worker with an ambiguous execution marker stops for reconciliation.
 
-The default route runs the Codex CLI with a ChatGPT login and Terra at xhigh effort. Specify `--codex /absolute/path/to/codex` if needed. `--marten-text` uses the current OpenAI subscription access token in Marten for planning, specification, revision and review. Coding, integration and verification still use the signed-in Codex CLI and isolated worktrees. The adapter never rotates Marten's refresh token. If the access token expires, the direct route waits for renewed credentials. A local readiness check does not prove network access or provider acceptance.
+The native worker uses Pandaemon’s OpenAI subscription login and bounded worktree file tools. Only implementation can write files. It has no shell or test execution tool. **Native verification blocks rather than accepting a model verdict for unrun tests.** Use a trusted external verifier on the exact integration revision. The isolated verification prototype is unavailable and has no host fallback. The explicit `--codex PATH` legacy adapter is separate and is never selected automatically.
 
-`panda providers` reads only local readiness from `$MARTEN_HOME/secrets` or `~/.marten/secrets`. `panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings and honors Marten's enabled setting. DeepSeek and Jev require explicit requests and can incur charges. Supply only permitted material. Credentials never belong in card text, prompts, scripts, logs or deliverables.
+`panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings. DeepSeek and Jev require explicit requests and can incur charges. Keep credentials out of card text, prompts, scripts, logs and deliverables.
 
 ### External workers
 

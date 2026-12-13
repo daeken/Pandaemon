@@ -22,13 +22,3 @@ pub mod runtime;
 pub mod self_deploy;
 mod snapshot;
 pub mod supervisor;
-
-/// Never copy Marten's credential store into a release, worktree or backup.
-pub fn marten_secrets() -> Result<std::path::PathBuf> {
-    use std::path::PathBuf;
-    let base = std::env::var_os("MARTEN_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".marten")))
-        .ok_or_else(|| anyhow::anyhow!("set MARTEN_HOME or HOME"))?;
-    Ok(base.join("secrets"))
-}

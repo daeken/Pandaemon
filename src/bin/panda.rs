@@ -170,18 +170,16 @@ enum Action {
         #[arg(long)]
         ticket: Option<PathBuf>,
     },
-    /// Run the local Codex worker loop.
+    /// Run the native worker with Pandaemon credentials.
     Run {
         /// Submit a verified release through the local supervisor when all active work drains.
         #[arg(long)]
         self_deploy: bool,
-        /// Use the current Marten OpenAI subscription token for text-only jobs.
-        #[arg(long)]
-        marten_text: bool,
         #[arg(long)]
         repo: PathBuf,
         #[arg(long, default_value = "HEAD")]
         base: String,
+        /// Explicit legacy adapter for compatibility tests. Never selected automatically.
         #[arg(long)]
         codex: Option<PathBuf>,
         #[arg(long)]
@@ -412,11 +410,16 @@ fn main() -> Result<()> {
                 return auth::login_openai(&home, std::io::stdout().lock());
             }
         },
-        Action::Providers => pandaemon::marten::status(&pandaemon::marten_secrets()?)?,
+        Action::Providers => auth::status(&home)?,
         Action::Invoke { provider } => {
             let input: Value =
                 serde_json::from_reader(std::io::stdin().lock()).context("expected JSON input")?;
-            pandaemon::marten::request(&pandaemon::marten_secrets()?, &provider, &input)?
+            if provider == "openai" {
+                auth::refresh(&home)?;
+            } else {
+                auth::status(&home)?;
+            }
+            pandaemon::marten::request(&pandaemon::auth::secrets(&home), &provider, &input)?
         }
         Action::Status => {
             let mut status = serde_json::to_value(releases::read(&home)?)?;
@@ -546,43 +549,18 @@ fn main() -> Result<()> {
         }
         Action::Run {
             self_deploy,
-            marten_text,
             repo,
             base,
             codex,
             once,
         } => {
             let codex = codex
-                .or_else(|| std::env::var_os("PANDAEMON_CODEX").map(PathBuf::from))
-                .unwrap_or_else(|| {
-                    let bundled = PathBuf::from(
-                        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-                    );
-                    if bundled.is_file() {
-                        bundled
-                    } else {
-                        PathBuf::from("codex")
-                    }
-                });
-            let codex = if codex.components().count() == 1 {
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .map(|p| p.join(&codex))
-                    .find(|p| p.is_file())
-                    .context("provide an absolute --codex executable")?
-            } else {
-                codex
-            };
-            let codex = codex.canonicalize().context("resolve Codex executable")?;
-            let secrets = marten_text.then(pandaemon::marten_secrets).transpose()?;
-            pandaemon::runner::run(
-                &home,
-                &repo,
-                &base,
-                &codex,
-                once,
-                secrets.as_deref(),
-                self_deploy,
-            )?;
+                .map(|path| {
+                    path.canonicalize()
+                        .context("resolve explicit Codex executable")
+                })
+                .transpose()?;
+            pandaemon::runner::run(&home, &repo, &base, codex.as_deref(), once, self_deploy)?;
             return Ok(());
         }
     };
