@@ -64,6 +64,7 @@ fn counts_follow_direct_committed_children_through_edits_and_restart() -> anyhow
         },
         &actor,
     )?;
+    assert_eq!(board.child_counts(a.id)?, (1, 1)); // own pause
     let a = board.edit_card(
         a.id,
         a.revision,
@@ -75,7 +76,18 @@ fn counts_follow_direct_committed_children_through_edits_and_restart() -> anyhow
         },
         &actor,
     )?;
-    assert_eq!(board.child_counts(a.id)?, (1, 1));
+    let done = board.edit_card(
+        done.id,
+        done.revision,
+        &Edit {
+            title: done.title.clone(),
+            column: done.column,
+            pause: Pause::Inherit,
+            parent_id: done.parent_id,
+        },
+        &actor,
+    )?;
+    assert_eq!(board.child_counts(a.id)?, (1, 1)); // inherited pause
     let backlog = board.create_card(a.id, "Unfinished", Column::Backlog, &actor)?;
     let grandchild = board.create_card(backlog.id, "Grandchild", Column::Backlog, &actor)?;
     // Unpause temporarily so the grandchild can finish. A pause doesn't affect counts.

@@ -121,6 +121,17 @@ fn lock(dir: &Path) -> Result<File> {
 }
 
 impl Workspace {
+    /// Each checked revision gets a distinct registration. This lets a failed
+    /// verification be retried on corrected input without losing the old tree.
+    pub fn open_pinned(root: &Path, repo: &Path, card: i64, sha: &str) -> Result<Self> {
+        ensure!(
+            matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected a full commit ID"
+        );
+        let sha = sha.to_ascii_lowercase();
+        Self::open(&root.join("revisions").join(&sha), repo, card, &sha)
+    }
+
     /// Open or create a registered worktree. A given card's repo and base are
     /// immutable. Dirty work remains in place when this object is dropped.
     pub fn open(root: &Path, repo: &Path, card: i64, base: &str) -> Result<Self> {

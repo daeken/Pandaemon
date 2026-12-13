@@ -120,7 +120,7 @@ pub fn verified(home: &Path, repo: &Path, id: i64, wait: bool) -> Result<Receipt
             card["reasons"] == serde_json::json!([]) && card["waiting"].is_null(),
             "release is not ready"
         );
-        let workspace = Workspace::open(&home.join("workspaces"), repo, id, &sha)?;
+        let workspace = Workspace::open_pinned(&home.join("workspaces"), repo, id, &sha)?;
         check_checkout(workspace.path(), &sha)?;
         let target = home.join("builds").join(&sha);
         fs::create_dir_all(&target)?;

@@ -236,7 +236,12 @@ impl LocalWorkspace {
         } else {
             self.base
         };
-        let workspace = Workspace::open(&home.join("workspaces"), &self.repo, id, &base)?;
+        let open = if kind == "verification" {
+            Workspace::open_pinned
+        } else {
+            Workspace::open
+        };
+        let workspace = open(&home.join("workspaces"), &self.repo, id, &base)?;
         match self.command {
             None => Ok(json!({"card":id, "path":workspace.path(), "base":base})),
             Some(WorkspaceAction::Bash { operation }) => {

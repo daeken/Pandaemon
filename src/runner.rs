@@ -228,12 +228,12 @@ fn perform(
         Ok(())
     };
     heartbeat()?;
-    let selected_base = if job.kind == "verification" {
-        job.commits[0].as_str()
+    let root = home.join("workspaces");
+    let workspace = if job.kind == "verification" {
+        Workspace::open_pinned(&root, repo, job.card, &job.commits[0])?
     } else {
-        base
+        Workspace::open(&root, repo, job.card, base)?
     };
-    let workspace = Workspace::open(&home.join("workspaces"), repo, job.card, selected_base)?;
     let mut checked = None;
     if job.kind == "integration" {
         for commit in &job.commits {
@@ -635,6 +635,93 @@ mod tests {
     }
 
     #[test]
+    fn read_only_failure_can_retry_after_acknowledged_release() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        let mut requests = Vec::new();
+        let mut send = |v: Value| {
+            requests.push(v);
+            Ok(json!({}))
+        };
+        let mut calls = 0;
+        let mut invoke = |_: &Path, _: &str, writable: bool, _: &mut dyn FnMut() -> Result<()>| {
+            assert!(!writable);
+            calls += 1;
+            if calls == 1 {
+                bail!("private-token");
+            }
+            Ok(r#"{"summary":"planned","verdict":"delivered"}"#.to_owned())
+        };
+        for _ in 0..2 {
+            process_claim(
+                &home,
+                &repo,
+                &base,
+                claim(30, "planning", json!([])),
+                &mut invoke,
+                &mut send,
+            )?;
+            assert!(!marker(&home, 30).exists());
+        }
+        let released = requests
+            .iter()
+            .find(|r| r["op"] == "release")
+            .context("missing release")?;
+        assert_ne!(released["blocked"], true);
+        assert!(
+            !released["reason"]
+                .as_str()
+                .unwrap()
+                .contains("private-token")
+        );
+        assert_eq!(requests.last().unwrap()["op"], "deliver");
+        assert_eq!(calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn reverify_new_input_preserves_previous_checkout() -> Result<()> {
+        let (_temp, home, repo, first) = fixture();
+        let author = Workspace::open(&home.join("workspaces"), &repo, 44, &first)?;
+        fs::write(author.path().join("correction"), "fixed")?;
+        let corrected = author.commit("corrected")?;
+        let mut paths = Vec::new();
+        let mut requests = Vec::new();
+        for sha in [&first, &corrected] {
+            let inputs =
+                json!([{"name":"integrated-revision","payload":json!({"commit":sha}).to_string()}]);
+            process_claim(
+                &home,
+                &repo,
+                &first,
+                claim(45, "verification", inputs),
+                &mut |path: &Path, _, writable, _| {
+                    assert!(!writable);
+                    assert_eq!(&git_head(path)?, sha);
+                    paths.push(path.to_owned());
+                    let verdict = if path.join("correction").exists() {
+                        "passed"
+                    } else {
+                        "failed"
+                    };
+                    Ok(json!({"summary":"checked", "verdict":verdict}).to_string())
+                },
+                &mut |v| {
+                    requests.push(v);
+                    Ok(json!({}))
+                },
+            )?;
+        }
+        let deliveries: Vec<_> = requests.iter().filter(|r| r["op"] == "deliver").collect();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0]["result"]["verdict"], "failed");
+        assert_eq!(deliveries[1]["result"]["verdict"], "passed");
+        assert_eq!(deliveries[1]["result"]["commit"], corrected);
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(git_head(&paths[0])?, first);
+        Ok(())
+    }
+
+    #[test]
     fn uncertain_execution_blocks_without_retry_and_scrubs_token() -> Result<()> {
         let (_temp, home, repo, base) = fixture();
         let mut requests = Vec::new();
@@ -651,7 +738,7 @@ mod tests {
             &home,
             &repo,
             &base,
-            claim(3, "planning", json!([])),
+            claim(3, "implementation", json!([])),
             &mut fail,
             &mut send,
         )?;
@@ -680,7 +767,7 @@ mod tests {
             &home,
             &repo,
             &base,
-            claim(3, "planning", json!([])),
+            claim(3, "implementation", json!([])),
             &mut never,
             &mut send,
         )?;
