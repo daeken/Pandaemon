@@ -170,6 +170,19 @@ enum Action {
         #[arg(long)]
         ticket: Option<PathBuf>,
     },
+    /// Run one feature through native work and hosted verification, without deploying.
+    Develop {
+        #[arg(long, value_parser = clap::value_parser!(i64).range(2..))]
+        feature_card: i64,
+        #[arg(long)]
+        repo: PathBuf,
+        /// Exact local GitHub base commit (full 40-character SHA).
+        #[arg(long)]
+        base: String,
+        /// Fast-forward main only after successful hosted verification.
+        #[arg(long)]
+        promote: bool,
+    },
     /// Run the native worker with Pandaemon credentials.
     Run {
         /// Submit a verified release through the local supervisor when all active work drains.
@@ -551,6 +564,20 @@ fn main() -> Result<()> {
                 json!({"op":"call_tool", "session":session(ticket.as_deref())?, "name":name, "args":args}),
             )?
         }
+        Action::Develop {
+            feature_card,
+            repo,
+            base,
+            promote,
+        } => {
+            let report = pandaemon::pipeline::run(&home, &repo, &base, feature_card, promote)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            ensure!(
+                report.passed(),
+                "hosted verification failed; nothing was promoted"
+            );
+            return Ok(());
+        }
         Action::Run {
             self_deploy,
             repo,
@@ -613,6 +640,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn develop_requires_explicit_feature_repo_and_base_and_defaults_to_no_promotion() {
+        let args = [
+            "panda",
+            "develop",
+            "--feature-card",
+            "77",
+            "--repo",
+            ".",
+            "--base",
+            "aaa",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Action::Develop {
+                feature_card: 77,
+                promote: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--promote"]))
+                .unwrap()
+                .command,
+            Action::Develop { promote: true, .. }
+        ));
+        assert!(Cli::try_parse_from(&args[..6]).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--self-deploy"])).is_err());
     }
 
     #[test]
