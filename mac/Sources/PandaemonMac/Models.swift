@@ -86,11 +86,16 @@ struct Board: Decodable {
     enum CodingKeys: String, CodingKey {
         case cards, truncated
         case totalCards = "total_cards"
+        case returnedCards = "returned_cards"
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         cards = try values.decode([Card].self, forKey: .cards)
+        if let returnedCards = try values.decodeIfPresent(Int.self, forKey: .returnedCards),
+           returnedCards != cards.count {
+            throw DecodingError.dataCorruptedError(forKey: .returnedCards, in: values, debugDescription: "Returned card count does not match cards")
+        }
         let explicitTruncated = try values.decodeIfPresent(Int.self, forKey: .truncated)
         truncated = explicitTruncated ?? 0
         if truncated < 0 {
