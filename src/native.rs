@@ -54,10 +54,8 @@ pub fn invoke(
     writable: bool,
     heartbeat: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
+    let worktree = open_for_turns(path, writable, heartbeat)?;
     let setup = |category, action| Diagnostic::new(category, 0, action);
-    heartbeat().map_err(|_| setup("lease", "check the worker lease and board connection"))?;
-    let worktree = Worktree::open(path, writable)
-        .map_err(|_| setup("worktree", "check that the Git worktree is available"))?;
     let secrets_root = secrets
         .canonicalize()
         .map_err(|_| setup("provider-auth", "check Pandaemon Settings"))?;
@@ -74,6 +72,34 @@ pub fn invoke(
         |instructions, input, heartbeat| {
             marten::worker_openai(&secrets_root, instructions, input, heartbeat)
         },
+    )
+}
+
+fn open_for_turns(
+    path: &Path,
+    writable: bool,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<Worktree> {
+    heartbeat()
+        .map_err(|_| Diagnostic::new("lease", 0, "check the worker lease and board connection"))?;
+    Ok(Worktree::open(path, writable)
+        .map_err(|_| Diagnostic::new("worktree", 0, "check that the Git worktree is available"))?)
+}
+
+/// Test binaries can supply turns without ever opening a credential store.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn invoke_with_test_provider(
+    path: &Path,
+    prompt: &str,
+    writable: bool,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+    model: impl FnMut(&str, &[Value], &mut dyn FnMut() -> Result<()>) -> Result<String>,
+) -> Result<String> {
+    run(
+        open_for_turns(path, writable, heartbeat)?,
+        prompt,
+        heartbeat,
+        model,
     )
 }
 

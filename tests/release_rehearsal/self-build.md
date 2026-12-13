@@ -51,3 +51,21 @@ The combined wrapper separately archives the production Mac sources and the test
 - **Release history and log:** the failed deployment and stale-probe reason after rollback, both failed and confirmed deployments after promotion, and the reason in the retained on-disk log rendered by the production preview after promotion.
 
 The harness uses never-ordered AppKit windows. It checks exact native label strings and requires the visible labels to change their own offscreen pixels when cleared; a JSON-only assertion or a mounted but clipped label is not enough. The harness injects board snapshots instead of driving the installed CLI or a live refresh, and hosts the log sheet body directly. It does not verify clicking the log/citation buttons, citation-sheet fetching, window-server compositing, installation, or a human's response. The outer sandbox remains in effect for Swift, its compiler subprocesses, and the harness and denies the LaunchServices daemon lookup in combined mode. The harness never activates the app, registers a service, or uses a live home or network. This is an integration check, not a pixel baseline across all OS versions, styles, or window sizes.
+
+## Combined supervised interruption and self-build proof
+
+Use `--with-recovery` in place of `--with-mac` to require both the interruption and the Mac proof:
+
+```sh
+bash scripts/tests/offline-self-build-rehearsal.sh --with-recovery \
+  "$(dirname "$(rustup which rustc)")" "$HOME/.cargo/registry" \
+  > /private/tmp/panda-self-build-recovery-evidence.json
+```
+
+The driver prepares the same guarded graph with deterministic planning and review answers over real CLI tickets. A separate Rust **test executable** takes the original implementation assignment and runs the production claim handling and native file tools with scripted provider replies. The test provider is compiled only into the macOS library test; it neither opens a credential store nor returns a final implementation result. The native worker itself creates and locks the pending marker and applies both edits. If that subprocess cannot run or acknowledge the edits, the rehearsal fails; it never writes a substitute marker.
+
+The driver crashes and restarts only the disposable supervisor group. It requires a new server generation on the exact prior release and a recorded `interrupted` attempt. While the original writer is still alive, the stale delivery must be denied and the real `resume-implementation` CLI must reject the held marker lock. The driver then kills and reaps its writer group, checks the exact retained diff against the reviewed fixture, commits only those files, and advances the registered protective ref with a compare-and-swap. Real `resume-implementation --confirm-reviewed` must deliver generation two with the same original input pins, archive the genuine marker unchanged, and leave the stale ticket fenced.
+
+On that same board, a separate guarded integration cherry-picks the recovered commit into its own checkout and audits concrete source and test lines. Verification runs the two offline Rust suites in a checkout pinned to that independent integration SHA. The same real fault trial, rollback, `ship --card --wait` promotion, fallback compatibility, closed-answer citations, and native Mac offscreen renders described above must then pass; the answer cites the recovered implementation product. JSON adds `implementation_recovery` with the fenced and resumed histories, resume receipt, writer exit and lock/stale denial evidence, and readmitted generation. A successful run also has `mac_offscreen.result == "passed"`.
+
+This is not unattended recovery or a live deployment: the driver performs the reviewed Git operations and terminates the independent writer, not the supervisor. Integration and verification use the existing deterministic external worker, not a live model. The failing binary is explicitly staged with `deploy --card`; only the corrected pinned build is shipped. The Mac harness renders the post-recovery release-path snapshots and recovered-product citations, not the interruption screen or a live refresh. The default and `--with-mac` modes retain their ordinary, uninterrupted implementation flow.

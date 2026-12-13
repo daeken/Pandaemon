@@ -979,6 +979,9 @@ pub fn run(
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod self_build_recovery;
+
 #[cfg(test)]
 mod tests {
     use super::*;
