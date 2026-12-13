@@ -56,6 +56,8 @@ if work["job"].get("feature"):
             for row in work["feature_criteria"]
         ]
         if key == "integrate":
+            # The committed-note fixture has no hosted execution prerequisite.
+            result["hosted_ci_dependencies"] = []
             for row in result["scope_checks"]:
                 row["behavior"] = {"path": "feature.txt", "line": 1, "excerpt": "implemented"}
                 row["verification"] = {"path": "feature_test.py", "line": 1, "excerpt": "assert open"}
