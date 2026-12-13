@@ -22,6 +22,11 @@ default-run = "panda"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+base64 = "0.22"
+form_urlencoded = "1"
+libc = "0.2"
+ring = "0.17"
+subtle = "2"
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

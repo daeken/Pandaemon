@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use pandaemon::{local, protocol::Request, releases};
+use pandaemon::{auth, local, protocol::Request, releases};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -25,6 +25,9 @@ enum Action {
     Status,
     /// Check local credential readiness, without network traffic or token refresh.
     Providers,
+    /// Manage Pandaemon's own provider credentials.
+    #[command(subcommand)]
+    Auth(AuthAction),
     /// Make a single explicit provider call with a JSON object from stdin.
     Invoke {
         #[arg(value_parser=["openai","deepseek","jev"])]
@@ -183,6 +186,27 @@ enum Action {
         codex: Option<PathBuf>,
         #[arg(long)]
         once: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// Check local readiness without network traffic or token refresh.
+    Status,
+    /// Save a key read only from raw stdin (not a command-line argument).
+    Set {
+        #[arg(value_parser = ["jev", "deepseek"])]
+        provider: String,
+    },
+    /// Forget this provider's credentials locally.
+    Logout {
+        #[arg(value_parser = ["openai", "jev", "deepseek"])]
+        provider: String,
+    },
+    /// Start browser authorization and wait for the loopback callback.
+    Login {
+        #[arg(value_parser = ["openai"])]
+        provider: String,
     },
 }
 
@@ -374,6 +398,20 @@ fn main() -> Result<()> {
     )?;
     let result = match cli.command {
         Action::Workspace(options) => options.execute(&home)?,
+        Action::Auth(action) => match action {
+            AuthAction::Status => auth::status(&home)?,
+            AuthAction::Set { provider } => {
+                auth::set_key(&home, &provider, std::io::stdin().lock())?;
+                return Ok(());
+            }
+            AuthAction::Logout { provider } => {
+                auth::logout(&home, &provider)?;
+                return Ok(());
+            }
+            AuthAction::Login { provider: _ } => {
+                return auth::login_openai(&home, std::io::stdout().lock());
+            }
+        },
         Action::Providers => pandaemon::marten::status(&pandaemon::marten_secrets()?)?,
         Action::Invoke { provider } => {
             let input: Value =
@@ -592,6 +630,11 @@ mod tests {
                 "/tmp/ticket",
             ],
             vec!["panda", "run", "--repo", ".", "--once"],
+            vec!["panda", "auth", "status"],
+            vec!["panda", "auth", "set", "jev"],
+            vec!["panda", "auth", "set", "deepseek"],
+            vec!["panda", "auth", "login", "openai"],
+            vec!["panda", "auth", "logout", "openai"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
