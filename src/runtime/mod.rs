@@ -5,6 +5,7 @@ pub mod answers;
 mod feature;
 mod plan;
 pub mod recovery;
+pub mod release;
 pub(crate) mod scope;
 pub use scope::CREATE_OP as GUARDED_FEATURE_OP;
 

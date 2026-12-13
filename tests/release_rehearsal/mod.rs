@@ -104,6 +104,191 @@ fn main() {{
 }
 
 #[test]
+fn guarded_feature_ships_and_imports_exact_release_inputs() {
+    let h = Harness::new(2500);
+    h.confirmed(&h.server, "initial");
+    let repo = h.fixture_repo();
+    seed_build_recipe(&h, &repo);
+    fs::write(h.home().join("release-rehearsal"), "").unwrap();
+    let worker = h.fixture_worker();
+    let feature = h.ok(&[
+        "feature",
+        "--id",
+        "guarded-ship",
+        "--title",
+        "Commit an executable note check",
+        "--actor",
+        "Test",
+        "--release",
+    ]);
+    let run = h.cmd(&[
+        "run",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--codex",
+        worker.to_str().unwrap(),
+        "--once",
+    ]);
+    assert!(
+        run.status.success(),
+        "runner: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let before = h.ok(&["board"]);
+    let release = card(&before, "release");
+    let id = &release["id"];
+    assert_eq!(release["parent_id"], feature["feature"]);
+    assert_eq!(release["column"], "Backlog");
+    assert_eq!(release["reasons"], json!([]));
+    let plan = product(&h, &feature["planning"], "work-graph");
+    assert!(result(&plan)["commit"].is_null());
+    let integrated = product(&h, &card(&before, "integrate")["id"], "integrated-revision");
+    let verified = product(&h, &card(&before, "verify")["id"], "verification-result");
+    let approval = product(
+        &h,
+        &card(&before, "approval")["id"],
+        "approved-specification",
+    );
+    let sha = result(&integrated)["commit"].as_str().unwrap().to_owned();
+    let pin = |p: &Value| json!({"product_id":p["id"],"revision":p["revision"]});
+    for p in [&integrated, &verified] {
+        for required in [&plan, &approval] {
+            assert!(p["inputs"].as_array().unwrap().contains(&pin(required)));
+        }
+    }
+    let ship = || {
+        h.cli(Path::new(PANDA))
+            .env("CARGO_NET_OFFLINE", "true")
+            .args([
+                "ship",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--card",
+                &id.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+
+    // Corrupt one edge at a time in this disposable database. A same-SHA
+    // verification with the wrong revision or approval must not even stage.
+    let db = rusqlite::Connection::open(h.home().join("data/board.sqlite")).unwrap();
+    let reject_ship = |reason: &str| {
+        let rejected = ship();
+        assert!(!rejected.status.success());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(error.contains(reason), "{error}");
+    };
+    for (edge, reason) in [
+        (&integrated, "verification references a different build"),
+        (&approval, "references different graph inputs"),
+    ] {
+        let params = rusqlite::params![verified["id"].as_i64(), edge["id"].as_i64()];
+        assert_eq!(db.execute("UPDATE product_inputs SET input_revision=input_revision+1 WHERE product_id=?1 AND input_id=?2", params).unwrap(), 1);
+        reject_ship(reason);
+        assert_eq!(db.execute("UPDATE product_inputs SET input_revision=input_revision-1 WHERE product_id=?1 AND input_id=?2", params).unwrap(), 1);
+    }
+    let check_id = verified["id"].as_i64().unwrap();
+    let approval_id = approval["id"].as_i64().unwrap();
+    let update_payload = |id, payload: &str| {
+        assert_eq!(
+            db.execute(
+                "UPDATE products SET payload=?1 WHERE id=?2",
+                rusqlite::params![payload, id]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    db.execute("UPDATE products SET kind='review' WHERE id=?1", [check_id])
+        .unwrap();
+    reject_ship("invalid kind for verification-result");
+    db.execute(
+        "UPDATE products SET kind='verification' WHERE id=?1",
+        [check_id],
+    )
+    .unwrap();
+    for bad in [
+        json!({"commit": sha, "verdict": "failed"}),
+        json!({"commit": "a".repeat(40), "verdict": "passed"}),
+    ] {
+        update_payload(check_id, &bad.to_string());
+        reject_ship("this commit did not pass verification");
+    }
+    update_payload(check_id, verified["payload"].as_str().unwrap());
+    let mut foreign = result(&approval);
+    foreign["created_cards"][3] = feature["planning"].clone();
+    update_payload(approval_id, &foreign.to_string());
+    reject_ship("execution graph was not created by this approval");
+    update_payload(approval_id, approval["payload"].as_str().unwrap());
+    assert!(!h.home().join("builds").exists());
+    assert_eq!(h.ok(&["board"]), before);
+
+    // A confirmed low-level deployment with the right SHA but no evidence
+    // binding is still not a guarded ship, and must not close the card.
+    let manual = h.proxy("pass-through");
+    h.ok(&[
+        "deploy",
+        manual.to_str().unwrap(),
+        "--id",
+        "manual-same-source",
+        "--source",
+        &sha,
+        "--card",
+        &id.to_string(),
+    ]);
+    let unbound = h.wait(|s| {
+        s["imported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("manual-same-source"))
+    });
+    let receipt = &unbound["deployments"]["manual-same-source"];
+    assert_eq!(receipt["outcome"], "confirmed");
+    let log = fs::read_to_string(h.home().join(receipt["log"].as_str().unwrap())).unwrap();
+    assert!(
+        log.contains("receipt is not bound to this guarded release evidence"),
+        "{log}"
+    );
+    assert_eq!(h.ok(&["board"]), before);
+
+    let out = ship();
+    assert!(
+        out.status.success(),
+        "ship: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let queued: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(queued["release"]["source"], sha);
+    let deployment = &queued["id"];
+    let shipped = h.wait(|s| s["imported"].as_array().unwrap().contains(deployment));
+    let confirmed = &shipped["deployments"][deployment.as_str().unwrap()];
+    assert_eq!(confirmed["outcome"], "confirmed");
+    assert_eq!(shipped["confirmed"], queued["release"]);
+    assert_eq!(card(&h.ok(&["board"]), "release")["column"], "Done");
+    let delivered = product(&h, id, "release-result");
+    let mut expected = [&integrated, &verified, &plan];
+    expected.sort_by_key(|p| p["id"].as_i64().unwrap());
+    assert_eq!(delivered["inputs"], json!(expected.map(pin)));
+    assert_eq!(result(&delivered)["receipt"], *confirmed);
+    assert_eq!(
+        release_events(&h, id),
+        [json!({"deployment":deployment,"evidence":confirmed})]
+    );
+    // A retry after the release card closes still returns the same receipt.
+    let again = ship();
+    assert!(again.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&again.stdout).unwrap(),
+        *confirmed
+    );
+    println!(
+        "guarded release card #{id} confirmed {sha} with plan {}, approval {}, verification {}",
+        plan["id"], approval["id"], verified["id"]
+    );
+}
+
+#[test]
 fn handover_bad_trial_then_verified_ship_on_same_board() {
     let h = Harness::new(2500);
     let initial = h.confirmed(&h.server, "initial");

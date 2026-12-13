@@ -297,7 +297,13 @@ impl Server {
             "release evidence exceeds the size limit"
         );
         let transcript = self.transcript(card)?;
-        pandaemon::runtime::recovery::confirm(&mut self.board, card, &evidence, now_seconds()?)?;
+        pandaemon::runtime::recovery::confirm(
+            &mut self.board,
+            card,
+            &deployment,
+            &evidence,
+            now_seconds()?,
+        )?;
         let id = format!(
             "release-result:{}",
             hex::encode(Sha256::digest(deployment.as_bytes()))
@@ -575,6 +581,24 @@ impl Server {
             Request::Agent(payload) => {
                 self.require_admitted()?;
                 ensure!(!self.rehearse, "agents are unavailable during rehearsal");
+                // Keep the request in the existing Agent envelope so the
+                // stable supervisor can forward it without a protocol update.
+                if payload["op"] == pandaemon::runtime::release::EVIDENCE_OP {
+                    ensure!(
+                        payload.get("session").is_none(),
+                        "expected an operator request"
+                    );
+                    let id = payload["card"]
+                        .as_i64()
+                        .context("release card is required")?;
+                    let evidence = pandaemon::runtime::release::evidence(&self.board, id)?;
+                    let card = self.board.get_card(id)?;
+                    return Ok(Reply::Card(
+                        json!({"evidence": evidence, "card": self.board_card(
+                        &card, now_seconds()?, self.board.child_counts(id)?,
+                    )?}),
+                    ));
+                }
                 Ok(Reply::Card(pandaemon::runtime::agent(
                     &mut self.board,
                     payload,

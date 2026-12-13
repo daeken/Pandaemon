@@ -67,52 +67,37 @@ pub fn drain(board: &Board, now: i64) -> Result<()> {
 
 /// Only an imported, promoted release whose source is exactly the revision
 /// that was integrated and verified can discharge a release assignment.
-pub fn confirm(board: &mut Board, id: i64, receipt: &Value, now: i64) -> Result<()> {
+pub fn confirm(
+    board: &mut Board,
+    id: i64,
+    deployment: &str,
+    receipt: &Value,
+    now: i64,
+) -> Result<()> {
     if receipt["outcome"] != "confirmed" || board.get_card(id)?.column == Column::Done {
         return Ok(());
     }
     let db = database()?;
     let task = job(&db, id)?;
-    if task.kind != "release" {
+    if task.kind != "release" || task.key != "release" || !board.eligibility(id, now)?.eligible {
         return Ok(());
     }
-    let commit = receipt["release"]["source"]
-        .as_str()
-        .context("release source is required")?;
-    let mut integrated = None;
-    let mut verified = None;
-    for dep in board.dependencies(id)? {
-        if let panda_board::Dependency::Delivery { card_id, name } = dep {
-            let Some(p) = board.output(card_id, &name)? else {
-                return Ok(());
-            };
-            let value: Value = serde_json::from_str(&p.payload)?;
-            if value["commit"] != commit {
-                return Ok(());
-            }
-            match name.as_str() {
-                "integrated-revision" => integrated = Some(p),
-                "verification-result" if value["verdict"] == "passed" => verified = Some(p),
-                _ => return Ok(()),
-            }
-        }
+    let selected = release::resolve(board, &db, id, &task)?;
+    let commit = selected.commit;
+    if receipt["release"]["source"] != commit {
+        return Ok(());
     }
-    let (Some(integrated), Some(verified)) = (integrated, verified) else {
-        return Ok(());
-    };
-    ensure!(
-        verified
-            .inputs
-            .iter()
-            .any(|i| i.product_id == integrated.id && i.revision == integrated.revision),
-        "verification references a different build"
-    );
-    if !board.eligibility(id, now)?.eligible {
-        return Ok(());
+    if task.feature.is_some() {
+        ensure!(
+            receipt["id"] == deployment
+                && receipt["card"] == id.to_string()
+                && deployment == selected.deployment,
+            "receipt is not bound to this guarded release evidence"
+        );
     }
     let skill = panda_skills::builtin("system/release")?;
     let lease = board.claim(id, "supervisor", now, TTL)?;
-    let snapshot = json!({"job": task,"skill":skill,"inputs":[integrated,verified]});
+    let snapshot = json!({"job": task,"skill":skill,"inputs":selected.inputs});
     event(&lease, "assignment", snapshot.clone(), now)?;
     let result = json!({"summary":"Promoted verified revision after supervised trial.","commit":commit,"receipt":receipt});
     finish(board, &lease, &snapshot, result, now)?;
