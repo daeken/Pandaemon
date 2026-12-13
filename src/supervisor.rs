@@ -18,6 +18,10 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(40);
 
+#[cfg(test)]
+#[path = "../tests/fixtures/transition_fault_hook.rs"]
+mod transition_fault_hook;
+
 #[derive(Clone, Copy)]
 pub struct Timing {
     pub readiness: Duration,
@@ -190,6 +194,8 @@ impl Supervisor {
                     && Instant::now() >= end
                 {
                     server.check_exit()?;
+                    #[cfg(test)]
+                    transition_fault_hook::pause(&self.home, "before-promotion");
                     change(&self.home, |j| {
                         ensure!(j.phase == Phase::Trial, "not a live trial");
                         let id = j.pending.take().context("missing trial")?;
@@ -205,6 +211,8 @@ impl Supervisor {
                         j.crashes.clear();
                         Ok(())
                     })?;
+                    #[cfg(test)]
+                    transition_fault_hook::pause(&self.home, "after-promotion");
                     self.promote_after = None;
                     return Ok(());
                 }
@@ -382,6 +390,8 @@ impl Supervisor {
                 j.phase = Phase::Preparing;
                 Ok(())
             })?;
+            #[cfg(test)]
+            transition_fault_hook::pause(&self.home, "preparing");
             let backups = self.home.join("backups");
             let tmp = tempfile::tempdir_in(&backups)?;
             snapshot::capture(&self.home.join("data"), tmp.path())?;
