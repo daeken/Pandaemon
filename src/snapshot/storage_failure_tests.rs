@@ -135,6 +135,8 @@ fn interrupted_restore_can_resume_after_either_directory_rename() {
             matches!(next.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
             "the installed data bypassed the old directory's writer lock"
         );
+        // Another parallel test may fork and temporarily inherit the descriptor.
+        held.as_ref().unwrap().unlock().unwrap();
         drop(held);
         next.try_lock().unwrap();
         assert_original(&data);
