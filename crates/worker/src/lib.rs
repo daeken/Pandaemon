@@ -60,6 +60,7 @@ struct Operation {
 }
 
 pub struct Workspace {
+    base_commit: String,
     path: PathBuf,
     dir: PathBuf,
     repo: PathBuf,
@@ -220,6 +221,7 @@ impl Workspace {
             "invalid worktree root"
         );
         let workspace = Self {
+            base_commit: registration.base_commit,
             path,
             dir,
             repo,
@@ -283,6 +285,7 @@ impl Workspace {
                 "retained workspace registration does not match repository, card, or base"
             );
             let workspace = Self {
+                base_commit: reg.base_commit,
                 path,
                 dir,
                 repo: repo.to_owned(),
@@ -297,6 +300,12 @@ impl Workspace {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The exact commit resolved when the worktree was registered, not the
+    /// current value of a possibly moving branch supplied to `open`.
+    pub fn base_commit(&self) -> &str {
+        &self.base_commit
     }
 
     fn update_ref(&self) -> Result<()> {

@@ -733,13 +733,15 @@ pub fn run(
             Ok(evidence)
         },
         &mut |path, commit, claim, checks, heartbeat| {
-            crate::runner::audit_retained_integration(&home, path, commit, claim, heartbeat, checks)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "native read-only integration audit failed: {}",
-                        crate::runner::execution_diagnostic(&e)
-                    )
-                })
+            crate::runner::audit_retained_integration(
+                &home, path, t.base, commit, claim, heartbeat, checks,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "native read-only integration audit failed: {}",
+                    crate::runner::execution_diagnostic(&e)
+                )
+            })
         },
     )
 }
