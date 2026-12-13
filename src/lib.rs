@@ -13,6 +13,7 @@ pub fn digest(path: &Path) -> Result<String> {
 mod child;
 pub mod local;
 pub mod marten;
+pub mod native;
 pub mod provider;
 pub mod releases;
 pub mod runner;
