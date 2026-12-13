@@ -203,6 +203,9 @@ enum Action {
         /// Require an explicit hosted CI binding for this original criterion ID (repeatable).
         #[arg(long, value_name = "CRITERION_ID")]
         require_hosted_ci: Vec<String>,
+        /// Verify this existing GitHub Actions run for audit context only; never adopts a pipeline receipt.
+        #[arg(long, value_name = "RUN_ID", value_parser = clap::value_parser!(u64).range(1..))]
+        evidence_run: Option<u64>,
     },
     /// Run the native worker with Pandaemon credentials.
     Run {
@@ -611,6 +614,7 @@ fn main() -> Result<()> {
             base,
             commit,
             require_hosted_ci,
+            evidence_run,
         } => {
             let delivery = pandaemon::resume_integration::run(
                 &home,
@@ -619,7 +623,10 @@ fn main() -> Result<()> {
                 feature_card,
                 &base,
                 &commit,
-                &require_hosted_ci,
+                pandaemon::resume_integration::ResumeOptions {
+                    required_ci: &require_hosted_ci,
+                    evidence_run,
+                },
             )?;
             json!({"card":card,"feature_card":feature_card,"commit":commit,
                 "product_id":delivery.id,"product_revision":delivery.revision,"promoted":false})
@@ -716,6 +723,41 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(&args[..6]).is_err());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--self-deploy"])).is_err());
+    }
+
+    #[test]
+    fn resume_integration_evidence_run_is_optional_and_requires_a_positive_id() {
+        let args = [
+            "panda",
+            "resume-integration",
+            "--card",
+            "17",
+            "--feature-card",
+            "12",
+            "--repo",
+            ".",
+            "--base",
+            "base",
+            "--commit",
+            "candidate",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Action::ResumeIntegration {
+                evidence_run: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(Cli::try_parse_from(args.into_iter().chain(["--evidence-run", "40000000001", "--require-hosted-ci", "plan-3"])).unwrap().command,
+            Action::ResumeIntegration { evidence_run: Some(40000000001), require_hosted_ci, .. }
+                if require_hosted_ci == ["plan-3"])
+        );
+        for invalid in ["0", "-1", "not-a-run", "18446744073709551616"] {
+            assert!(
+                Cli::try_parse_from(args.into_iter().chain(["--evidence-run", invalid])).is_err()
+            );
+        }
     }
 
     #[test]

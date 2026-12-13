@@ -333,9 +333,10 @@ fn offline(
         &mut |request| board.request(request),
         &mut || {
             readiness.set(readiness.get() + 1);
-            Ok(())
+            Ok(None)
         },
-        &mut |path, commit, claim, heartbeat| {
+        &mut |path, commit, claim, checks, heartbeat| {
+            assert!(checks.evidence.is_none());
             audits.set(audits.get() + 1);
             assert_eq!(readiness.get(), 1);
             assert_eq!(path, repo.path);
@@ -351,6 +352,30 @@ fn offline(
             )
         },
     )
+}
+
+#[test]
+fn unverified_diagnostic_evidence_leaves_board_and_marker_untouched() -> Result<()> {
+    let repo = Repo::new(false)?;
+    let mut board = Fixture::new(Scenario::Normal, &repo)?;
+    let refs = git(&repo.repo, &["show-ref"])?;
+    let err = resume(
+        &repo.target(),
+        &[],
+        &mut |request| board.request(request),
+        &mut || Err(hosted::HostedError::InvalidReceipt.into()),
+        &mut |_, _, _, _, _| panic!("invalid diagnostic run cannot reach audit"),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(hosted::HostedError::InvalidReceipt)
+    ));
+    assert!(board.calls.is_empty());
+    assert!(board.product.is_none());
+    assert_eq!(fs::read(repo.marker())?, MARKER);
+    assert_eq!(git(&repo.repo, &["show-ref"])?, refs);
+    Ok(())
 }
 
 #[test]
@@ -514,7 +539,7 @@ fn refuses_dirty_missing_or_wrong_workspace_and_conflicting_revision() -> Result
             &[],
             &mut |req| board.request(req),
             &mut || panic!("wrong head cannot refresh"),
-            &mut |_, _, _, _| panic!("wrong head cannot audit")
+            &mut |_, _, _, _, _| panic!("wrong head cannot audit")
         )
         .is_err()
     );

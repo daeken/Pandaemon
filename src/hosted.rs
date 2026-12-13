@@ -6,7 +6,6 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use std::{
     env, fmt, fs,
     io::{Read, Write},
@@ -153,6 +152,95 @@ fn revalidate_with(
     budget.pulse()
 }
 
+/// Prompt-only facts. Deliberately not a HostedReceipt and not serializable.
+#[derive(Debug)]
+pub(crate) struct AuditEvidence {
+    integration_oid: String,
+    run_id: u64,
+}
+
+impl AuditEvidence {
+    pub(crate) fn prompt_facts(&self) -> String {
+        format!(
+            "\nController-verified diagnostic test facts (read-only GitHub metadata): run {}, attempt 1, passed the pinned macOS 15 workflow for exact candidate {}. The locked serial Rust workspace suite (`cargo test --locked --workspace -- --test-threads=1`) and Swift Mac client suite (`swift test --package-path mac`) passed. These facts establish only those executions, not which acceptance criteria they exercise. Inspect committed behavior and targeted verification independently; report any gaps. Do not claim additional tests ran. Any required hosted_ci_dependencies binding still applies: execution for the develop pipeline is pending; this diagnostic run cannot satisfy it.",
+            self.run_id, self.integration_oid,
+        )
+    }
+}
+
+/// Observe an explicitly selected diagnostic run. Never dispatch, create a
+/// journal, or return anything that can be adopted as a pipeline receipt.
+pub(crate) fn audit_evidence(base: &str, oid: &str, run_id: u64) -> Result<AuditEvidence> {
+    audit_evidence_with(base, oid, run_id, &mut Gh)
+}
+
+fn audit_evidence_with(
+    base: &str,
+    oid: &str,
+    run_id: u64,
+    api: &mut impl Api,
+) -> Result<AuditEvidence> {
+    if run_id == 0 || !hex_string(base, 40) || !hex_string(oid, 40) || base == oid {
+        return Err(HostedError::InvalidRequest);
+    }
+    let mut budget = Budget {
+        until: Instant::now() + CALL_TIMEOUT * 6 + Duration::from_secs(1),
+        heartbeat: &mut || Ok(()),
+        last: None,
+    };
+    check_repo(api, &mut budget)?;
+    check_workflow_bytes(api, &mut budget, base)?;
+    let workflow_id = active_workflow_id(api, &mut budget)?;
+    let run = read_run(api, &mut budget, workflow_id, run_id)?;
+    require_success_on_base(&run, base)?;
+    let correlation = run
+        .display_title
+        .strip_prefix(&format!("Verify {oid} "))
+        .filter(|value| hex_string(value, 32))
+        .ok_or(HostedError::InvalidReceipt)?;
+    let candidate_branch = format!("{CANDIDATE_PREFIX}{oid}");
+    validate_jobs(
+        fetch_jobs(api, &mut budget, run_id)?,
+        &Verification {
+            integration_oid: oid,
+            workflow_sha: base,
+            correlation,
+            candidate_branch: &candidate_branch,
+        },
+        run_id,
+        false,
+    )?;
+    // The jobs endpoint is attempt-specific. Check the current run again so
+    // a rerun observed while reading jobs cannot make attempt 1 look current.
+    let current = read_run(api, &mut budget, workflow_id, run_id)?;
+    require_success_on_base(&current, base)?;
+    if current.display_title != run.display_title {
+        return Err(HostedError::InvalidReceipt);
+    }
+    budget.pulse()?;
+    Ok(AuditEvidence {
+        integration_oid: oid.to_owned(),
+        run_id,
+    })
+}
+
+fn require_success_on_base(run: &Run, base: &str) -> Result<()> {
+    if run.head_sha != base {
+        return Err(HostedError::WorkflowHeadChanged);
+    }
+    if run.status != "completed" || run.conclusion.as_deref() != Some("success") {
+        return Err(HostedError::RunUnsuccessful);
+    }
+    Ok(())
+}
+
+struct Verification<'a> {
+    integration_oid: &'a str,
+    workflow_sha: &'a str,
+    correlation: &'a str,
+    candidate_branch: &'a str,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     integration_oid: String,
@@ -177,6 +265,15 @@ enum Outcome {
 }
 
 impl Journal {
+    fn verification(&self) -> Verification<'_> {
+        Verification {
+            integration_oid: &self.integration_oid,
+            workflow_sha: &self.workflow_sha,
+            correlation: &self.correlation,
+            candidate_branch: &self.candidate_branch,
+        }
+    }
+
     fn receipt(&self) -> Result<HostedReceipt> {
         Ok(HostedReceipt {
             integration_oid: self.integration_oid.clone(),
@@ -457,16 +554,20 @@ fn get_main(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<String> {
     Ok(main.object.sha)
 }
 
-fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String)> {
+fn check_repo(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<()> {
     const ERROR: HostedError = HostedError::UntrustedWorkflow;
     let repo: Repo = get(api, REPO_API, budget, ERROR)?;
     if repo.full_name != REPO || repo.private {
         return Err(ERROR);
     }
-    let main = get_main(api, budget)?;
+    Ok(())
+}
+
+fn check_workflow_bytes(api: &mut impl Api, budget: &mut Budget<'_>, sha: &str) -> Result<()> {
+    const ERROR: HostedError = HostedError::UntrustedWorkflow;
     let content: Content = get(
         api,
-        &format!("{REPO_API}/contents/{WORKFLOW_PATH}?ref={main}"),
+        &format!("{REPO_API}/contents/{WORKFLOW_PATH}?ref={sha}"),
         budget,
         ERROR,
     )?;
@@ -475,9 +576,14 @@ fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String
     }
     let compact: String = content.content.lines().collect();
     let bytes = STANDARD.decode(compact).map_err(|_| ERROR)?;
-    if Sha256::digest(&bytes) != Sha256::digest(WORKFLOW_BYTES) {
+    if bytes != WORKFLOW_BYTES {
         return Err(ERROR);
     }
+    Ok(())
+}
+
+fn active_workflow_id(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<u64> {
+    const ERROR: HostedError = HostedError::UntrustedWorkflow;
     let workflow: Workflow = get(
         api,
         &format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}"),
@@ -491,13 +597,21 @@ fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String
     {
         return Err(ERROR);
     }
+    Ok(workflow.id)
+}
+
+fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String)> {
+    check_repo(api, budget)?;
+    let main = get_main(api, budget)?;
+    check_workflow_bytes(api, budget, &main)?;
+    let workflow_id = active_workflow_id(api, budget)?;
     // workflow_dispatch only accepts a branch/tag name. Refuse a known move
     // before dispatch, and require the same validated head SHA in the receipt
     // to catch a race after this check.
     if get_main(api, budget)? != main {
-        return Err(ERROR);
+        return Err(HostedError::UntrustedWorkflow);
     }
-    Ok((workflow.id, main))
+    Ok((workflow_id, main))
 }
 
 #[derive(Deserialize)]
@@ -613,7 +727,12 @@ fn observe_once(
             Ok(Some(journal.receipt()?))
         }
         Some("failure") => {
-            validate_jobs(fetch_jobs(api, budget, id)?, journal, id, true)?;
+            validate_jobs(
+                fetch_jobs(api, budget, id)?,
+                &journal.verification(),
+                id,
+                true,
+            )?;
             Err(HostedError::TestFailed(journal.receipt()?))
         }
         Some(
@@ -630,12 +749,20 @@ fn authenticated_run(
     journal: &Journal,
     id: u64,
 ) -> Result<Run> {
+    let run = read_run(api, budget, journal.workflow_id, id)?;
+    if run.display_title != journal.title() {
+        return Err(HostedError::InvalidReceipt);
+    }
+    Ok(run)
+}
+
+fn read_run(api: &mut impl Api, budget: &mut Budget<'_>, workflow_id: u64, id: u64) -> Result<Run> {
     let error = HostedError::InvalidReceipt;
     let endpoint = format!("{REPO_API}/actions/runs/{id}");
     let run: Run = get(api, &endpoint, budget, error.clone())?;
     if run.id != id
         || run.id == 0
-        || run.workflow_id != journal.workflow_id
+        || run.workflow_id != workflow_id
         || run.repository.full_name != REPO
         || run.repository.private
         || run.head_repository.full_name != REPO
@@ -649,7 +776,6 @@ fn authenticated_run(
         || run.event != "workflow_dispatch"
         || run.head_branch != "main"
         || !hex_string(&run.head_sha, 40)
-        || run.display_title != journal.title()
         || run.run_attempt != 1
     {
         return Err(error);
@@ -672,7 +798,12 @@ fn check_jobs(
     journal: &Journal,
     id: u64,
 ) -> Result<()> {
-    validate_jobs(fetch_jobs(api, budget, id)?, journal, id, false)
+    validate_jobs(
+        fetch_jobs(api, budget, id)?,
+        &journal.verification(),
+        id,
+        false,
+    )
 }
 
 fn discovery_start(journal: &Journal) -> Result<String> {
@@ -728,18 +859,18 @@ fn discover(api: &mut impl Api, budget: &mut Budget<'_>, journal: &Journal) -> R
     Ok(None)
 }
 
-fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64, failed: bool) -> Result<()> {
+fn validate_jobs(jobs: Jobs, verification: &Verification<'_>, id: u64, failed: bool) -> Result<()> {
     let error = HostedError::InvalidReceipt;
     if jobs.total_count != jobs.jobs.len() || !matches!(jobs.total_count, 2 | 3) {
         return Err(error);
     }
     let receipt_name = format!(
         "Receipt {} {}",
-        journal.integration_oid, journal.correlation
+        verification.integration_oid, verification.correlation
     );
     let receipt_step = format!(
         "Confirm trusted verification completed for {}",
-        journal.candidate_branch
+        verification.candidate_branch
     );
     let mut ids = std::collections::HashSet::new();
     let mut suites = std::collections::HashSet::new();
@@ -750,7 +881,7 @@ fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64, failed: bool) -> Result
             || !suites.insert(job.name.as_str())
             || job.run_id != id
             || job.run_attempt != 1
-            || job.head_sha != journal.workflow_sha
+            || job.head_sha != verification.workflow_sha
             || job.status != "completed"
         {
             return Err(error);
@@ -933,6 +1064,9 @@ impl Api for Gh {
 }
 
 #[cfg(test)]
+pub(crate) use tests::fixture_audit_evidence;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
@@ -960,6 +1094,9 @@ mod tests {
         in_progress: bool,
         duplicate: bool,
         wrong_pin: bool,
+        diagnostic_oid: Option<String>,
+        rerun_after_jobs: bool,
+        unavailable_run: bool,
         bad_run: Option<(&'static str, Value)>,
         bad_receipt: Option<(&'static str, Value)>,
         failed_rust_step: Option<usize>,
@@ -1055,6 +1192,9 @@ mod tests {
                 json!({"workflow_runs": runs})
             } else if target == format!("{REPO_API}/actions/runs/{RUN}") {
                 self.run_fetches += 1;
+                if self.unavailable_run {
+                    return Err(HostedError::Unavailable);
+                }
                 let mut run = json!({
                     "id": RUN, "workflow_id": WORKFLOW, "path": format!("{WORKFLOW_PATH}@refs/heads/main"),
                     "repository": repo(), "head_repository": repo(), "event": "workflow_dispatch", "head_branch": "main",
@@ -1062,6 +1202,9 @@ mod tests {
                     "status": if self.in_progress {"in_progress"} else {"completed"},
                     "conclusion": (!self.in_progress).then_some("success"),
                 });
+                if self.rerun_after_jobs && self.job_fetches != 0 {
+                    run["run_attempt"] = json!(2);
+                }
                 if let Some((key, value)) = &self.bad_run {
                     run[*key] = value.clone();
                 }
@@ -1070,11 +1213,13 @@ mod tests {
                 == format!("{REPO_API}/actions/runs/{RUN}/attempts/1/jobs?per_page=100")
             {
                 self.job_fetches += 1;
+                let oid = self.diagnostic_oid.as_deref().unwrap_or(OID);
+                let branch = format!("{CANDIDATE_PREFIX}{oid}");
                 let mut receipt = job(
                     3,
-                    &format!("Receipt {OID} {}", self.correlation.as_ref().unwrap()),
+                    &format!("Receipt {oid} {}", self.correlation.as_ref().unwrap()),
                     vec![step(&format!(
-                        "Confirm trusted verification completed for {REF}"
+                        "Confirm trusted verification completed for {branch}"
                     ))],
                 );
                 if let Some((key, value)) = &self.bad_receipt {
@@ -1110,6 +1255,148 @@ mod tests {
             };
             Ok(serde_json::to_vec(&response).unwrap())
         }
+    }
+
+    fn diagnostic(oid: &str) -> Sim {
+        let correlation = "0123456789abcdef0123456789abcdef";
+        Sim {
+            title: Some(format!("Verify {oid} {correlation}")),
+            correlation: Some(correlation.into()),
+            diagnostic_oid: Some(oid.into()),
+            ..Sim::default()
+        }
+    }
+
+    pub(crate) fn fixture_audit_evidence(oid: &str) -> AuditEvidence {
+        audit_evidence_with(MAIN, oid, RUN, &mut diagnostic(oid)).unwrap()
+    }
+
+    #[test]
+    fn diagnostic_evidence_is_get_only_and_carries_only_fixed_test_facts() {
+        let mut api = diagnostic(OID);
+        let facts = audit_evidence_with(MAIN, OID, RUN, &mut api)
+            .unwrap()
+            .prompt_facts();
+        assert_eq!(
+            (api.posts, api.lookups, api.run_fetches, api.job_fetches),
+            (0, 0, 2, 1)
+        );
+        assert_eq!(api.now, 0);
+        assert!(facts.contains(&format!("run {RUN}, attempt 1")));
+        assert!(facts.contains(OID));
+        assert!(facts.contains("cargo test --locked --workspace -- --test-threads=1"));
+        assert!(facts.contains("swift test --package-path mac"));
+        assert!(facts.contains("execution for the develop pipeline is pending"));
+        assert!(!facts.contains(api.correlation.as_ref().unwrap()));
+        assert!(!facts.contains(REF));
+    }
+
+    #[test]
+    fn diagnostic_evidence_rejects_untrusted_run_or_inexact_correlation() {
+        for (field, value, expected) in [
+            (
+                "head_sha",
+                json!(NEW_MAIN),
+                HostedError::WorkflowHeadChanged,
+            ),
+            ("id", json!(RUN + 1), HostedError::InvalidReceipt),
+            (
+                "workflow_id",
+                json!(WORKFLOW + 1),
+                HostedError::InvalidReceipt,
+            ),
+            ("head_branch", json!("other"), HostedError::InvalidReceipt),
+            (
+                "head_repository",
+                json!({"full_name":"fork/Pandaemon", "private":false}),
+                HostedError::InvalidReceipt,
+            ),
+            (
+                "path",
+                json!(".github/workflows/other.yml"),
+                HostedError::InvalidReceipt,
+            ),
+            ("event", json!("push"), HostedError::InvalidReceipt),
+            ("run_attempt", json!(2), HostedError::InvalidReceipt),
+            (
+                "display_title",
+                json!(format!("Verify {NEW_MAIN} {}", "a".repeat(32))),
+                HostedError::InvalidReceipt,
+            ),
+            (
+                "display_title",
+                json!(format!("Verify {OID} {}", "A".repeat(32))),
+                HostedError::InvalidReceipt,
+            ),
+            (
+                "display_title",
+                json!(format!("Verify {OID} {} extra", "a".repeat(32))),
+                HostedError::InvalidReceipt,
+            ),
+            ("conclusion", json!("failure"), HostedError::RunUnsuccessful),
+            ("status", json!("in_progress"), HostedError::RunUnsuccessful),
+        ] {
+            let mut api = diagnostic(OID);
+            api.bad_run = Some((field, value));
+            assert_eq!(
+                audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+                expected,
+                "{field}"
+            );
+            assert_eq!((api.posts, api.lookups, api.job_fetches), (0, 0, 0));
+        }
+        let mut api = diagnostic(OID);
+        api.wrong_pin = true;
+        assert_eq!(
+            audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+            HostedError::UntrustedWorkflow
+        );
+        assert_eq!(api.run_fetches, 0);
+        api.wrong_pin = false;
+        api.unavailable_run = true;
+        assert_eq!(
+            audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+            HostedError::Unavailable
+        );
+        assert_eq!(api.job_fetches, 0);
+    }
+
+    #[test]
+    fn diagnostic_evidence_rejects_inexact_jobs_and_attempt_changes() {
+        for (field, value) in [
+            (
+                "steps",
+                json!([step(
+                    "Confirm trusted verification completed for refs/heads/other"
+                )]),
+            ),
+            ("name", json!(format!("Receipt {OID} {}", "f".repeat(32)))),
+            ("run_attempt", json!(2)),
+            ("head_sha", json!(NEW_MAIN)),
+        ] {
+            let mut api = diagnostic(OID);
+            api.bad_receipt = Some((field, value));
+            assert_eq!(
+                audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+                HostedError::InvalidReceipt
+            );
+        }
+        let mut api = diagnostic(OID);
+        api.swift_test_conclusion = Some("skipped");
+        assert_eq!(
+            audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+            HostedError::InvalidReceipt
+        );
+        let mut api = diagnostic(OID);
+        api.rerun_after_jobs = true;
+        assert_eq!(
+            audit_evidence_with(MAIN, OID, RUN, &mut api).unwrap_err(),
+            HostedError::InvalidReceipt
+        );
+        assert_eq!(
+            (api.posts, api.lookups, api.run_fetches, api.job_fetches),
+            (0, 0, 2, 1)
+        );
     }
 
     fn request(dir: &Path) -> HostedRequest<'_> {
