@@ -41,6 +41,9 @@ struct Card: Decodable, Identifiable, Hashable {
         pause = try values.decodeIfPresent(String.self, forKey: .pause) ?? "Normal"
         revision = try values.decodeIfPresent(Int.self, forKey: .revision) ?? 1
         blockedDescendants = try values.decodeIfPresent(Int.self, forKey: .blockedDescendants) ?? 0
+        if blockedDescendants < 0 {
+            throw DecodingError.dataCorruptedError(forKey: .blockedDescendants, in: values, debugDescription: "Blocked descendant count cannot be negative")
+        }
         completedChildren = try values.decodeIfPresent(Int.self, forKey: .completedChildren)
         totalChildren = try values.decodeIfPresent(Int.self, forKey: .totalChildren)
         if let completed = completedChildren, completed < 0 {
