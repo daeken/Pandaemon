@@ -58,7 +58,7 @@ impl HostedReceipt {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostedError {
     InvalidRequest,
     State,
@@ -67,7 +67,8 @@ pub enum HostedError {
     UntrustedWorkflow,
     WorkflowHeadChanged,
     InvalidReceipt,
-    TestFailed,
+    TestFailed(HostedReceipt),
+    RunUnsuccessful,
     TimedOut,
     Interrupted,
 }
@@ -82,7 +83,8 @@ impl fmt::Display for HostedError {
             Self::UntrustedWorkflow => "approved workflow is not active on trusted GitHub main",
             Self::WorkflowHeadChanged => "correlated GitHub Actions run loaded a different main SHA than the approved workflow snapshot",
             Self::InvalidReceipt => "GitHub Actions run does not match the trusted verification receipt",
-            Self::TestFailed => "matched GitHub Actions verification did not succeed",
+            Self::TestFailed(_) => "matched GitHub Actions verification failed",
+            Self::RunUnsuccessful => "matched GitHub Actions verification did not complete with a usable verdict",
             Self::TimedOut => "hosted verification deadline exceeded; dispatch was not retried",
             Self::Interrupted => "hosted verification interrupted by controller heartbeat",
         })
@@ -104,6 +106,44 @@ pub fn verify(
     run(request, &mut Gh, heartbeat)
 }
 
+/// For a promotion retry, independently recheck the exact delivered pass.
+/// Requires an existing terminal successful journal and checks GitHub's run
+/// and attempt-specific jobs again. Never creates state or dispatches a run.
+pub fn revalidate(
+    request: &HostedRequest<'_>,
+    receipt: &HostedReceipt,
+    heartbeat: impl FnMut() -> anyhow::Result<()>,
+) -> Result<()> {
+    revalidate_with(request, receipt, &mut Gh, heartbeat)
+}
+
+fn revalidate_with(
+    request: &HostedRequest<'_>,
+    receipt: &HostedReceipt,
+    api: &mut impl Api,
+    mut heartbeat: impl FnMut() -> anyhow::Result<()>,
+) -> Result<()> {
+    let path = journal_path(request)?;
+    let journal = load(&path, request)?.ok_or(HostedError::State)?;
+    if !matches!(journal.outcome, Some(Outcome::Passed)) || journal.receipt()? != *receipt {
+        return Err(HostedError::InvalidReceipt);
+    }
+    let mut budget = Budget {
+        until: Instant::now() + CALL_TIMEOUT * 2 + Duration::from_secs(1),
+        heartbeat: &mut heartbeat,
+        last: None,
+    };
+    let run = authenticated_run(api, &mut budget, &journal, receipt.run_id)?;
+    if run.head_sha != journal.workflow_sha {
+        return Err(HostedError::WorkflowHeadChanged);
+    }
+    if run.status != "completed" || run.conclusion.as_deref() != Some("success") {
+        return Err(HostedError::InvalidReceipt);
+    }
+    check_jobs(api, &mut budget, &journal, receipt.run_id)?;
+    budget.pulse()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     integration_oid: String,
@@ -121,6 +161,7 @@ struct Journal {
 enum Outcome {
     Passed,
     Failed,
+    RunUnsuccessful,
     Invalid,
     WorkflowHeadChanged,
     Expired,
@@ -150,16 +191,49 @@ fn hex_string(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn run(
-    request: &HostedRequest<'_>,
-    api: &mut impl Api,
-    mut heartbeat: impl FnMut() -> anyhow::Result<()>,
-) -> Result<HostedReceipt> {
+fn journal_path(request: &HostedRequest<'_>) -> Result<std::path::PathBuf> {
     if !hex_string(request.integration_oid, 40)
         || request.candidate_branch.strip_prefix(CANDIDATE_PREFIX) != Some(request.integration_oid)
     {
         return Err(HostedError::InvalidRequest);
     }
+    Ok(request
+        .state_dir
+        .join(format!("{}.json", request.integration_oid)))
+}
+
+fn load(path: &Path, request: &HostedRequest<'_>) -> Result<Option<Journal>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(HostedError::State),
+    };
+    let mut bytes = Vec::new();
+    file.take(8193)
+        .read_to_end(&mut bytes)
+        .map_err(|_| HostedError::State)?;
+    if bytes.len() > 8192 {
+        return Err(HostedError::State);
+    }
+    let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| HostedError::State)?;
+    if journal.integration_oid != request.integration_oid
+        || journal.candidate_branch != request.candidate_branch
+        || !hex_string(&journal.workflow_sha, 40)
+        || !hex_string(&journal.correlation, 32)
+        || journal.workflow_id == 0
+        || journal.run_id == Some(0)
+    {
+        return Err(HostedError::State);
+    }
+    Ok(Some(journal))
+}
+
+fn run(
+    request: &HostedRequest<'_>,
+    api: &mut impl Api,
+    mut heartbeat: impl FnMut() -> anyhow::Result<()>,
+) -> Result<HostedReceipt> {
+    let path = journal_path(request)?;
     let state_io = |_| HostedError::State;
     fs::create_dir_all(request.state_dir).map_err(state_io)?;
     let lock = fs::File::options()
@@ -177,36 +251,15 @@ fn run(
         Err(fs::TryLockError::WouldBlock) => return Err(HostedError::Busy),
         Err(_) => return Err(HostedError::State),
     }
-    let path = request
-        .state_dir
-        .join(format!("{}.json", request.integration_oid));
     let now = api.now()?;
     let mut budget = Budget {
         until: Instant::now() + DEADLINE,
         heartbeat: &mut heartbeat,
         last: None,
     };
-    let mut journal = match fs::File::open(&path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(8193).read_to_end(&mut bytes).map_err(state_io)?;
-            if bytes.len() > 8192 {
-                return Err(HostedError::State);
-            }
-            let journal: Journal =
-                serde_json::from_slice(&bytes).map_err(|_| HostedError::State)?;
-            if journal.integration_oid != request.integration_oid
-                || journal.candidate_branch != request.candidate_branch
-                || !hex_string(&journal.workflow_sha, 40)
-                || !hex_string(&journal.correlation, 32)
-                || journal.workflow_id == 0
-                || journal.run_id == Some(0)
-            {
-                return Err(HostedError::State);
-            }
-            journal
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let mut journal = match load(&path, request)? {
+        Some(journal) => journal,
+        None => {
             let (workflow_id, workflow_sha) = preflight(api, &mut budget)?;
             let mut nonce = [0; 16];
             ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
@@ -233,12 +286,12 @@ fn run(
             }
             journal
         }
-        Err(_) => return Err(HostedError::State),
     };
     if let Some(outcome) = journal.outcome {
         return match outcome {
             Outcome::Passed => journal.receipt(),
-            Outcome::Failed => Err(HostedError::TestFailed),
+            Outcome::Failed => Err(HostedError::TestFailed(journal.receipt()?)),
+            Outcome::RunUnsuccessful => Err(HostedError::RunUnsuccessful),
             Outcome::Invalid => Err(HostedError::InvalidReceipt),
             Outcome::WorkflowHeadChanged => Err(HostedError::WorkflowHeadChanged),
             Outcome::Expired => Err(HostedError::TimedOut),
@@ -251,7 +304,8 @@ fn run(
     let result = observe(api, &mut budget, &path, &mut journal);
     journal.outcome = match &result {
         Ok(_) => Some(Outcome::Passed),
-        Err(HostedError::TestFailed) => Some(Outcome::Failed),
+        Err(HostedError::TestFailed(_)) => Some(Outcome::Failed),
+        Err(HostedError::RunUnsuccessful) => Some(Outcome::RunUnsuccessful),
         Err(HostedError::InvalidReceipt) => Some(Outcome::Invalid),
         Err(HostedError::WorkflowHeadChanged) => Some(Outcome::WorkflowHeadChanged),
         Err(HostedError::TimedOut) => Some(Outcome::Expired),
@@ -377,44 +431,44 @@ fn get_main(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<String> {
 }
 
 fn preflight(api: &mut impl Api, budget: &mut Budget<'_>) -> Result<(u64, String)> {
-    let error = HostedError::UntrustedWorkflow;
-    let repo: Repo = get(api, REPO_API, budget, error)?;
+    const ERROR: HostedError = HostedError::UntrustedWorkflow;
+    let repo: Repo = get(api, REPO_API, budget, ERROR)?;
     if repo.full_name != REPO || repo.private {
-        return Err(error);
+        return Err(ERROR);
     }
     let main = get_main(api, budget)?;
     let content: Content = get(
         api,
         &format!("{REPO_API}/contents/{WORKFLOW_PATH}?ref={main}"),
         budget,
-        error,
+        ERROR,
     )?;
     if content.path != WORKFLOW_PATH || content.kind != "file" || content.encoding != "base64" {
-        return Err(error);
+        return Err(ERROR);
     }
     let compact: String = content.content.lines().collect();
-    let bytes = STANDARD.decode(compact).map_err(|_| error)?;
+    let bytes = STANDARD.decode(compact).map_err(|_| ERROR)?;
     if Sha256::digest(&bytes) != Sha256::digest(WORKFLOW_BYTES) {
-        return Err(error);
+        return Err(ERROR);
     }
     let workflow: Workflow = get(
         api,
         &format!("{REPO_API}/actions/workflows/{WORKFLOW_FILE}"),
         budget,
-        error,
+        ERROR,
     )?;
     if workflow.id == 0
         || workflow.path != WORKFLOW_PATH
         || workflow.name != WORKFLOW_NAME
         || workflow.state != "active"
     {
-        return Err(error);
+        return Err(ERROR);
     }
     // workflow_dispatch only accepts a branch/tag name. Refuse a known move
     // before dispatch, and require the same validated head SHA in the receipt
     // to catch a race after this check.
     if get_main(api, budget)? != main {
-        return Err(error);
+        return Err(ERROR);
     }
     Ok((workflow.id, main))
 }
@@ -502,7 +556,6 @@ fn observe_once(
     path: &Path,
     journal: &mut Journal,
 ) -> Result<Option<HostedReceipt>> {
-    let error = HostedError::InvalidReceipt;
     let id = match journal.run_id {
         Some(id) => id,
         None => {
@@ -512,8 +565,47 @@ fn observe_once(
             id
         }
     };
+    let run = authenticated_run(api, budget, journal, id)?;
+    if run.head_sha != journal.workflow_sha {
+        // Store the correlated run and both workflow SHAs together with the
+        // terminal reason. Neither SHA is substituted for the candidate SHA.
+        journal.run_id = Some(id);
+        journal.observed_workflow_sha = Some(run.head_sha);
+        return Err(HostedError::WorkflowHeadChanged);
+    }
+    if journal.run_id.is_none() {
+        journal.run_id = Some(id);
+        save(path, journal)?;
+    }
+    if run.status != "completed" {
+        return Ok(None);
+    }
+    match run.conclusion.as_deref() {
+        Some("success") => {
+            check_jobs(api, budget, journal, id)?;
+            Ok(Some(journal.receipt()?))
+        }
+        Some("failure") => {
+            validate_jobs(fetch_jobs(api, budget, id)?, journal, id, true)?;
+            Err(HostedError::TestFailed(journal.receipt()?))
+        }
+        Some(
+            "cancelled" | "timed_out" | "action_required" | "neutral" | "skipped" | "stale"
+            | "startup_failure",
+        ) => Err(HostedError::RunUnsuccessful),
+        _ => Err(HostedError::InvalidReceipt),
+    }
+}
+
+fn authenticated_run(
+    api: &mut impl Api,
+    budget: &mut Budget<'_>,
+    journal: &Journal,
+    id: u64,
+) -> Result<Run> {
+    let error = HostedError::InvalidReceipt;
     let endpoint = format!("{REPO_API}/actions/runs/{id}");
-    let run: Run = get(api, &endpoint, budget, error)?;
+    let run: Run = get(api, &endpoint, budget, error.clone())?;
     if run.id != id
         || run.id == 0
         || run.workflow_id != journal.workflow_id
@@ -535,36 +627,25 @@ fn observe_once(
     {
         return Err(error);
     }
-    if run.head_sha != journal.workflow_sha {
-        // Store the correlated run and both workflow SHAs together with the
-        // terminal reason. Neither SHA is substituted for the candidate SHA.
-        journal.run_id = Some(id);
-        journal.observed_workflow_sha = Some(run.head_sha);
-        return Err(HostedError::WorkflowHeadChanged);
-    }
-    if journal.run_id.is_none() {
-        journal.run_id = Some(id);
-        save(path, journal)?;
-    }
-    if run.status != "completed" {
-        return Ok(None);
-    }
-    match run.conclusion.as_deref() {
-        Some("success") => {}
-        Some(
-            "failure" | "cancelled" | "timed_out" | "action_required" | "neutral" | "skipped"
-            | "stale" | "startup_failure",
-        ) => return Err(HostedError::TestFailed),
-        _ => return Err(error),
-    }
-    let jobs: Jobs = get(
+    Ok(run)
+}
+
+fn fetch_jobs(api: &mut impl Api, budget: &mut Budget<'_>, id: u64) -> Result<Jobs> {
+    get(
         api,
-        &format!("{endpoint}/attempts/1/jobs?per_page=100"),
+        &format!("{REPO_API}/actions/runs/{id}/attempts/1/jobs?per_page=100"),
         budget,
-        error,
-    )?;
-    validate_jobs(jobs, journal, id)?;
-    Ok(Some(journal.receipt()?))
+        HostedError::InvalidReceipt,
+    )
+}
+
+fn check_jobs(
+    api: &mut impl Api,
+    budget: &mut Budget<'_>,
+    journal: &Journal,
+    id: u64,
+) -> Result<()> {
+    validate_jobs(fetch_jobs(api, budget, id)?, journal, id, false)
 }
 
 fn discovery_start(journal: &Journal) -> Result<String> {
@@ -620,9 +701,9 @@ fn discover(api: &mut impl Api, budget: &mut Budget<'_>, journal: &Journal) -> R
     Ok(None)
 }
 
-fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64) -> Result<()> {
+fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64, failed: bool) -> Result<()> {
     let error = HostedError::InvalidReceipt;
-    if jobs.total_count != 3 || jobs.jobs.len() != 3 {
+    if jobs.total_count != jobs.jobs.len() || !matches!(jobs.total_count, 2 | 3) {
         return Err(error);
     }
     let receipt_name = format!(
@@ -635,6 +716,7 @@ fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64) -> Result<()> {
     );
     let mut ids = std::collections::HashSet::new();
     let mut suites = std::collections::HashSet::new();
+    let mut failed_step = false;
     for job in &jobs.jobs {
         if job.id == 0
             || !ids.insert(job.id)
@@ -643,33 +725,70 @@ fn validate_jobs(jobs: Jobs, journal: &Journal, id: u64) -> Result<()> {
             || job.run_attempt != 1
             || job.head_sha != journal.workflow_sha
             || job.status != "completed"
-            || job.conclusion.as_deref() != Some("success")
         {
             return Err(error);
         }
-        let step_passed = |name| {
+        let step_concluded = |name, conclusion| {
             let mut steps = job.steps.iter().filter(|step| step.name == name);
             steps.next().is_some_and(|step| {
-                step.status == "completed" && step.conclusion.as_deref() == Some("success")
+                step.status == "completed" && step.conclusion.as_deref() == Some(conclusion)
             }) && steps.next().is_none()
         };
-        let valid = match job.name.as_str() {
+        match job.name.as_str() {
             "Verify Rust" | "Verify Swift" => {
                 let command = if job.name == "Verify Rust" {
                     "Rust workspace including process and recovery tests"
                 } else {
                     "Mac client"
                 };
-                step_passed("Fetch exact public revision without credentials")
-                    && step_passed(command)
-                    && step_passed("Confirm integration revision and clean tracked sources")
+                if !step_concluded("Fetch exact public revision without credentials", "success") {
+                    return Err(if failed {
+                        HostedError::RunUnsuccessful
+                    } else {
+                        error
+                    });
+                }
+                if failed
+                    && job.conclusion.as_deref() == Some("failure")
+                    && step_concluded(command, "failure")
+                {
+                    failed_step = true;
+                } else if job.conclusion.as_deref() != Some("success")
+                    || !step_concluded(command, "success")
+                    || !step_concluded(
+                        "Confirm integration revision and clean tracked sources",
+                        "success",
+                    )
+                {
+                    return Err(if failed {
+                        HostedError::RunUnsuccessful
+                    } else {
+                        error
+                    });
+                }
             }
-            name if name == receipt_name => step_passed(receipt_step.as_str()),
-            _ => false,
-        };
-        if !valid {
-            return Err(error);
+            name if name == receipt_name => {
+                if failed {
+                    if job.conclusion.as_deref() != Some("skipped") {
+                        return Err(error);
+                    }
+                } else if job.conclusion.as_deref() != Some("success")
+                    || !step_concluded(receipt_step.as_str(), "success")
+                {
+                    return Err(error);
+                }
+            }
+            _ => return Err(error),
         }
+    }
+    if !suites.contains("Verify Rust")
+        || !suites.contains("Verify Swift")
+        || (!failed && !suites.contains(receipt_name.as_str()))
+    {
+        return Err(error);
+    }
+    if failed && !failed_step {
+        return Err(HostedError::RunUnsuccessful);
     }
     Ok(())
 }
@@ -816,6 +935,7 @@ mod tests {
         wrong_pin: bool,
         bad_run: Option<(&'static str, Value)>,
         bad_receipt: Option<(&'static str, Value)>,
+        failed_rust_step: Option<usize>,
     }
 
     fn repo() -> Value {
@@ -932,8 +1052,21 @@ mod tests {
                 if let Some((key, value)) = &self.bad_receipt {
                     receipt[*key] = value.clone();
                 }
-                json!({"total_count": 3, "jobs": [
-                    job(1, "Verify Rust", verification_steps("Rust workspace including process and recovery tests")),
+                let mut rust = job(
+                    1,
+                    "Verify Rust",
+                    verification_steps("Rust workspace including process and recovery tests"),
+                );
+                if let Some(index) = self.failed_rust_step {
+                    rust["conclusion"] = json!("failure");
+                    rust["steps"][index]["conclusion"] = json!("failure");
+                    for i in (index + 1)..3 {
+                        rust["steps"][i]["conclusion"] = json!("skipped");
+                    }
+                    receipt["conclusion"] = json!("skipped");
+                    receipt["steps"] = json!([]);
+                }
+                json!({"total_count": 3, "jobs": [rust,
                     job(2, "Verify Swift", verification_steps("Mac client")), receipt]})
             } else {
                 panic!("unexpected simulated endpoint: {target}");
@@ -1097,20 +1230,112 @@ mod tests {
     }
 
     #[test]
-    fn matched_run_failure_is_terminal() {
+    fn matched_test_failure_returns_same_bound_receipt_on_resume() {
         let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
         let mut api = Sim {
             bad_run: Some(("conclusion", json!("failure"))),
+            failed_rust_step: Some(1),
             ..Default::default()
         };
-        for _ in 0..2 {
+        let Err(HostedError::TestFailed(receipt)) = run(&request, &mut api, || Ok(())) else {
+            panic!("expected matched failure");
+        };
+        assert_eq!(receipt.run_id, RUN);
+        assert_eq!(receipt.integration_oid, OID);
+        assert_eq!(receipt.workflow_sha, MAIN);
+        assert_eq!(
+            receipt.url(),
+            format!("https://github.com/{REPO}/actions/runs/{RUN}/attempts/1")
+        );
+        assert_eq!(
+            run(&request, &mut api, || Ok(())),
+            Err(HostedError::TestFailed(receipt.clone()))
+        );
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+        assert_eq!((api.posts, api.run_fetches, api.job_fetches), (1, 1, 1));
+    }
+
+    #[test]
+    fn infrastructure_failures_and_cancellation_are_not_test_failures() {
+        for (conclusion, failed_rust_step) in [
+            ("cancelled", None),
+            ("startup_failure", None),
+            ("failure", Some(0)),
+            ("failure", Some(2)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut api = Sim {
+                bad_run: Some(("conclusion", json!(conclusion))),
+                failed_rust_step,
+                ..Default::default()
+            };
             assert_eq!(
                 run(&request(dir.path()), &mut api, || Ok(())),
-                Err(HostedError::TestFailed)
+                Err(HostedError::RunUnsuccessful)
             );
         }
-        assert_eq!(journal(dir.path()).run_id, Some(RUN));
-        assert_eq!((api.posts, api.run_fetches, api.job_fetches), (1, 1, 0));
+    }
+
+    #[test]
+    fn promotion_revalidation_is_read_only_and_requires_exact_delivered_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim::default();
+        let receipt = run(&request, &mut api, || Ok(())).unwrap();
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Ok(())
+        );
+        let wrong = HostedReceipt {
+            run_id: RUN + 1,
+            ..receipt.clone()
+        };
+        assert_eq!(
+            revalidate_with(&request, &wrong, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+        fs::remove_file(journal_path(&request).unwrap()).unwrap();
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::State)
+        );
+        assert!(!journal_path(&request).unwrap().exists());
+        assert_eq!(
+            (api.posts, api.lookups, api.run_fetches, api.job_fetches),
+            (1, 1, 2, 2)
+        );
+    }
+
+    #[test]
+    fn promotion_revalidation_rejects_changed_remote_identity_or_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(dir.path());
+        let mut api = Sim::default();
+        let receipt = run(&request, &mut api, || Ok(())).unwrap();
+        api.bad_run = Some(("run_attempt", json!(2)));
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+        api.bad_run = Some(("head_sha", json!(NEW_MAIN)));
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::WorkflowHeadChanged)
+        );
+        api.bad_run = None;
+        api.bad_receipt = Some(("run_id", json!(RUN + 1)));
+        assert_eq!(
+            revalidate_with(&request, &receipt, &mut api, || Ok(())),
+            Err(HostedError::InvalidReceipt)
+        );
+        assert_eq!(
+            (api.posts, api.lookups, api.run_fetches, api.job_fetches),
+            (1, 1, 4, 2)
+        );
     }
 
     #[test]
