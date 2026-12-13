@@ -76,6 +76,24 @@ If an original criterion explicitly requires a hosted test pass, the audit can c
 
 If a final integration audit is malformed or its citations fail validation, the worker allows one corrective read-only audit on the same clean commit under the same lease. It reports canonical criterion IDs for missing rows and explicit gaps, or which row and citation field to correct, without replaying the rejected answer or cherry-picking again. An explicit scope gap, lease loss, changed checkout, or uncertain delivery is not retried by this loop.
 
+### Recovering an interrupted implementation
+
+`resume-implementation` can finish a **first-attempt native feature implementation** after the supervisor restarts and fences the original lease. Both the original native runner and the recovery CLI/server must support this path. Use an explicit full `--base` SHA when starting the worker; legacy markers, symbolic bases such as `HEAD`, other workers, preexisting blocks, intervening card edits or attempts, and unresolved operations are not recoverable this way. Never convert an old marker to the new format.
+
+1. Stop the dispatchers and any controller using this board. Confirm the original worker has stopped before inspecting or editing its retained worktree. Keep other operators/tools out of it. Review `panda history CARD` for the supervised interruption and the exact approved inputs. The recovery command independently checks interruption evidence and acquires the marker lock held by the original native writer; a restart alone does not prove the writer is gone.
+2. Review all retained tracked, staged, untracked and ignored changes in the **registered detached** checkout (`$PANDAEMON_HOME/workspaces/card-$IMPLEMENTATION_CARD/worktree`), against the exact approved specification and base. Review or run checks as appropriate, then manually commit only the intended changes as one nonempty commit directly on the original base. Preserve anything unreviewed separately; the checkout must be clean, including ignored files. Do not reset or clean it blindly.
+3. Read `git_ref` from the same card workspace's `registration.json`. If that protective ref is still at the base after your manual commit, pin the reviewed commit with `git -C "$WORKTREE" update-ref "$RETAINED_REF" "$COMMIT_SHA" "$BASE_SHA"`. If the ref differs from both the base and reviewed commit, stop and reconcile manually. Do not edit the registration or pending marker. Confirm the exact commit/diff, then explicitly consent to delivery:
+
+```sh
+panda --home "$PANDAEMON_HOME" resume-implementation --card "$IMPLEMENTATION_CARD" \
+  --feature-card "$FEATURE_CARD" --repo "$REPO" --base "$BASE_SHA" --commit "$COMMIT_SHA" \
+  --summary 'Describe what was reviewed, what checks ran, and any limitations' --confirm-reviewed
+```
+
+Recovery does not change the checkout, replay model turns, run tests, or contact a remote. It claims the unchanged card revision and previous attempt generation and compares the exact pinned inputs before delivering. The result records manual review, not automatic verification; independent integration and verification are still required. Only a confirmed matching delivery archives the marker. For any refusal or uncertain result, leave the marker and inspect history and the worktree; do not blindly reclaim or retry. A failure after acquiring the new claim may need manual reconciliation. This is an operator-assisted path, not transparent failover.
+
+### Recovering an interrupted integration
+
 To recover one blocked native feature integration, first stop feature workers/controllers and confirm the interrupted worker is no longer running. Use the exact full base and retained integration commit SHAs:
 
 ```sh

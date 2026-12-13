@@ -12,11 +12,13 @@ use std::{
     process::Command,
 };
 
+#[path = "resume_integration/implementation.rs"]
+pub mod implementation;
 #[cfg(test)]
 mod tests;
 
 const WORKER: &str = "panda-resume-integration";
-const MARKER: &[u8] = b"execution may require reconciliation\n";
+pub(crate) const MARKER: &[u8] = b"execution may require reconciliation\n";
 
 type BoardRequest<'a> = dyn FnMut(Request) -> Result<Value> + 'a;
 type Audit<'a> = dyn FnMut(&Path, &str, Value, AuditChecks<'_>, &mut dyn FnMut() -> Result<()>) -> Result<Value>
@@ -31,7 +33,7 @@ struct Target<'a> {
     feature: i64,
 }
 
-fn full_oid(oid: &str) -> bool {
+pub(crate) fn full_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64)
         && oid
             .bytes()
@@ -88,12 +90,7 @@ fn commit_tree(repo: &Path, oid: &str, parent: &str) -> Result<String> {
     Ok(std::str::from_utf8(tree)?.to_owned())
 }
 
-fn verify_workspace(
-    t: &Target<'_>,
-    path: &Path,
-    retained_ref: &str,
-    implementation: &str,
-) -> Result<()> {
+fn verify_clean_checkout(t: &Target<'_>, path: &Path, retained_ref: &str) -> Result<()> {
     ensure!(
         Path::new(&git_line(t.repo, &["rev-parse", "--show-toplevel"])?) == t.repo
             && Path::new(&git_line(path, &["rev-parse", "--show-toplevel"])?) == path,
@@ -110,7 +107,7 @@ fn verify_workspace(
             .any(|entry| entry[0] == header
                 && entry[1] == format!("HEAD {}", t.commit).as_bytes()
                 && entry[2] == b"detached"),
-        "expected the registered detached integration checkout at the exact commit"
+        "expected the registered detached checkout at the exact commit"
     );
     for (repo, revision, expected) in [
         (path, "HEAD", t.commit),
@@ -161,8 +158,18 @@ fn verify_workspace(
                 ]
             )?
             .is_empty(),
-        "retained integration workspace is not clean"
+        "retained workspace is not clean"
     );
+    Ok(())
+}
+
+fn verify_workspace(
+    t: &Target<'_>,
+    path: &Path,
+    retained_ref: &str,
+    implementation: &str,
+) -> Result<()> {
+    verify_clean_checkout(t, path, retained_ref)?;
     let tree = commit_tree(t.repo, t.commit, t.base)?;
     ensure!(
         tree == commit_tree(t.repo, implementation, t.base)?
@@ -179,25 +186,38 @@ fn verify_workspace(
 struct Pending {
     path: PathBuf,
     identity: (u64, u64),
+    contents: Vec<u8>,
 }
 
 impl Pending {
-    fn open(home: &Path, card: i64) -> Result<Self> {
+    fn path(home: &Path, card: i64) -> Result<PathBuf> {
         let dir = home.join("runner-pending");
         ensure!(
             fs::symlink_metadata(&dir)?.is_dir() && dir.canonicalize()? == dir,
             "invalid pending marker directory"
         );
-        let path = dir.join(card.to_string());
-        let identity = Self::identify(&path)?;
-        Ok(Self { path, identity })
+        Ok(dir.join(card.to_string()))
     }
 
-    fn identify(path: &Path) -> Result<(u64, u64)> {
+    fn open(home: &Path, card: i64) -> Result<Self> {
+        let path = Self::path(home, card)?;
+        Self::with_contents(path, MARKER.to_vec())
+    }
+
+    fn with_contents(path: PathBuf, contents: Vec<u8>) -> Result<Self> {
+        let identity = Self::identify(&path, &contents)?;
+        Ok(Self {
+            path,
+            identity,
+            contents,
+        })
+    }
+
+    fn identify(path: &Path, contents: &[u8]) -> Result<(u64, u64)> {
         let meta =
             fs::symlink_metadata(path).context("expected the retained native runner marker")?;
         ensure!(
-            meta.is_file() && meta.len() == MARKER.len() as u64 && fs::read(path)? == MARKER,
+            meta.is_file() && meta.len() == contents.len() as u64 && fs::read(path)? == contents,
             "not a native runner pending marker"
         );
         Ok((meta.dev(), meta.ino()))
@@ -205,7 +225,7 @@ impl Pending {
 
     fn check(&self) -> Result<()> {
         ensure!(
-            Self::identify(&self.path)? == self.identity,
+            Self::identify(&self.path, &self.contents)? == self.identity,
             "pending marker changed"
         );
         Ok(())
@@ -469,8 +489,7 @@ fn validate_result(
 
 fn agent(request: &mut BoardRequest<'_>, payload: Value) -> Result<Value> {
     // Do not echo remote errors from session-bearing requests.
-    request(Request::Agent(payload))
-        .map_err(|_| anyhow::anyhow!("integration board operation failed"))
+    request(Request::Agent(payload)).map_err(|_| anyhow::anyhow!("recovery board operation failed"))
 }
 
 fn resume(

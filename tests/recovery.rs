@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 mod storage_recovery;
 mod release_rehearsal;
+mod implementation_recovery;
 
 const SUPERVISOR: &str = env!("CARGO_BIN_EXE_panda-supervisor");
 const PANDA: &str = env!("CARGO_BIN_EXE_panda");
