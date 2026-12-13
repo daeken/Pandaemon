@@ -44,6 +44,21 @@ elif key in ("integrate", "verify"):
     assert pathlib.Path("feature.txt").read_text() == "implemented\n"
     if key == "verify":
         verdict = "passed"
-output.write_text(json.dumps({"summary": "Local automation fixture " + key, "verdict": verdict}))
+result = {"summary": "Local automation fixture " + key, "verdict": verdict}
+if work["job"].get("feature"):
+    if key == "feature-plan":
+        result["acceptance_checks"] = ["Read the committed note and assert the expected content"]
+    if key == "implement":
+        pathlib.Path("feature_test.py").write_text('assert open("feature.txt").read().strip() == "implemented"\n')
+    if key in ("definition", "approval", "integrate"):
+        result["scope_checks"] = [
+            {"id": row["id"], "status": "covered", "evidence": "The note contains the requested content"}
+            for row in work["feature_criteria"]
+        ]
+        if key == "integrate":
+            for row in result["scope_checks"]:
+                row["behavior"] = {"path": "feature.txt", "line": 1, "excerpt": "implemented"}
+                row["verification"] = {"path": "feature_test.py", "line": 1, "excerpt": "assert open"}
+output.write_text(json.dumps(result))
 if key == "implement" and (fixture / "gate-implementation").exists():
     (fixture / "implementation-finished").touch()

@@ -80,6 +80,7 @@ trait Backend {
     fn native(&mut self) -> Result<()>;
     fn request(&mut self, request: Request) -> Result<Value>;
     fn check_base(&mut self, commit: &str) -> Result<()>;
+    fn check_scope_evidence(&mut self, commit: &str, evidence: &Value) -> Result<()>;
     fn hosted(&mut self, target: &Target, session: &str) -> Result<Receipt>;
     fn load_receipt(&mut self, target: &Target) -> Result<Option<Receipt>>;
     fn store_receipt(&mut self, target: &Target, receipt: &Receipt) -> Result<()>;
@@ -235,6 +236,8 @@ fn target(backend: &mut impl Backend, feature: i64) -> Result<Target> {
         .filter(|oid| full_oid(oid))
         .context("integration is not a full lowercase GitHub commit SHA")?
         .to_owned();
+    crate::runtime::scope::require_audit(&payload, &commit)?;
+    backend.check_scope_evidence(&commit, &payload["scope_checks"])?;
     let result = products(&verification)?
         .into_iter()
         .rev()
@@ -786,6 +789,10 @@ impl Controller<'_> {
 }
 
 impl Backend for Controller<'_> {
+    fn check_scope_evidence(&mut self, commit: &str, evidence: &Value) -> Result<()> {
+        crate::runtime::scope::verify_git_evidence(&self.repo, commit, evidence)
+    }
+
     fn preflight(&mut self) -> Result<()> {
         self.check_paths(None)?;
         ensure!(
@@ -1078,7 +1085,14 @@ mod tests {
                     name: INTEGRATED.into(),
                     kind: "integration".into(),
                     creator: "test".into(),
-                    payload: json!({"commit":commit}).to_string(),
+                    payload: json!({"commit":commit,
+                        "feature_scope_audit":{"version":1,"commit":commit,"criteria":[
+                            {"id":"goal","requirement":"Original outcome"},
+                            {"id":"plan-1","requirement":"Exercise the outcome"}]},
+                        "scope_checks":[{"id":"goal","status":"covered","evidence":"Inspected exact implementation",
+                            "behavior":{"path":"src/lib.rs","line":1,"excerpt":"result"},"verification":{"path":"tests/feature.rs","line":1,"excerpt":"assert"}},
+                            {"id":"plan-1","status":"covered","evidence":"Checked outcome fixture",
+                             "behavior":{"path":"src/lib.rs","line":1,"excerpt":"result"},"verification":{"path":"tests/feature.rs","line":1,"excerpt":"assert"}}] }).to_string(),
                     criteria: String::new(),
                     inputs: vec![],
                 },
@@ -1131,6 +1145,10 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn check_scope_evidence(&mut self, _commit: &str, _evidence: &Value) -> Result<()> {
+            Ok(())
+        }
+
         fn preflight(&mut self) -> Result<()> {
             self.ops.push("preflight");
             ensure!(!self.stale_base, "remote main moved");
@@ -1240,6 +1258,35 @@ mod tests {
             ensure!(!self.promotion_error, "promotion interrupted");
             Ok(())
         }
+    }
+
+    #[test]
+    fn hosted_pass_does_not_authorize_promotion_without_exact_scope_audit() -> Result<()> {
+        let mut fake = Fake::new(Verdict::Passed);
+        let audited = fake.integration.payload.clone();
+        fake.integration.payload = json!({"commit":fake.returned.commit}).to_string();
+        assert!(
+            develop(&mut fake, FEATURE, true)
+                .unwrap_err()
+                .to_string()
+                .contains("no feature scope audit")
+        );
+        assert!(!fake.ops.contains(&"hosted") && !fake.ops.contains(&"promote"));
+
+        fake.integration.payload = audited;
+        assert!(develop(&mut fake, FEATURE, false)?.passed());
+        fake.ops.clear();
+        let mut payload: Value = serde_json::from_str(&fake.integration.payload)?;
+        payload["feature_scope_audit"]["commit"] = json!("b".repeat(40));
+        fake.integration.payload = payload.to_string();
+        assert!(
+            develop(&mut fake, FEATURE, true)
+                .unwrap_err()
+                .to_string()
+                .contains("no complete scope audit")
+        );
+        assert!(fake.ops.is_empty());
+        Ok(())
     }
 
     #[test]

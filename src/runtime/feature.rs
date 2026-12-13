@@ -9,6 +9,8 @@ pub struct Brief {
     title: String,
     actor: String,
     #[serde(default)]
+    acceptance_checks: Vec<String>,
+    #[serde(default)]
     release: bool,
 }
 
@@ -123,6 +125,7 @@ pub fn start(board: &mut Board, msg: &Value) -> Result<Value> {
             && brief.actor.len() <= 128,
         "invalid feature title or actor"
     );
+    scope::validate_checks(&brief.acceptance_checks, false)?;
     let ids = create(
         board,
         &brief,
@@ -151,7 +154,11 @@ pub fn start(board: &mut Board, msg: &Value) -> Result<Value> {
 }
 
 pub fn check_pair(job: &Job, inputs: &[Product]) -> Result<()> {
-    if !matches!(job.kind.as_str(), "implementation" | "verification") {
+    if !matches!(
+        job.kind.as_str(),
+        "implementation" | "verification" | "integration"
+    ) || (job.kind == "integration" && job.feature.is_none())
+    {
         return Ok(());
     }
     let Some(approval) = inputs.iter().find(|p| p.name == "approved-specification") else {
@@ -168,6 +175,111 @@ pub fn check_pair(job: &Job, inputs: &[Product]) -> Result<()> {
             .any(|i| i.product_id == spec.id && i.revision == spec.revision),
         "approval covers a different specification"
     );
+    Ok(())
+}
+
+fn one_input<'a>(inputs: &'a [Product], names: &[&str]) -> Result<&'a Product> {
+    let mut matches = inputs.iter().filter(|p| names.contains(&p.name.as_str()));
+    let input = matches
+        .next()
+        .with_context(|| format!("missing feature input: {}", names.join(" or ")))?;
+    ensure!(matches.next().is_none(), "ambiguous feature input");
+    Ok(input)
+}
+
+fn payload(product: &Product) -> Result<Value> {
+    Ok(serde_json::from_str(&product.payload)?)
+}
+
+fn pins(product: &Product, input: &Product) -> bool {
+    product
+        .inputs
+        .iter()
+        .any(|i| i.product_id == input.id && i.revision == input.revision)
+}
+
+pub fn contract(job: &Job, inputs: &[Product]) -> Result<Option<Value>> {
+    let Some(brief) = &job.feature else {
+        return Ok(None);
+    };
+    if matches!(job.kind.as_str(), "verification" | "release") {
+        let integrated = payload(one_input(inputs, &["integrated-revision"])?)?;
+        scope::require_audit(
+            &integrated,
+            integrated["commit"]
+                .as_str()
+                .context("missing integration commit")?,
+        )?;
+    }
+    let plan = if job.kind == "planning" {
+        Vec::new()
+    } else {
+        let plan = one_input(inputs, &["work-graph"])?;
+        // A successor plan must not silently replace the plan seen by the
+        // prior draft, review, or approval. Restart from planning instead.
+        for upstream in inputs.iter().filter(|p| {
+            matches!(
+                p.name.as_str(),
+                "specification" | "revised-work" | "review" | "approved-specification"
+            )
+        }) {
+            ensure!(
+                pins(upstream, plan),
+                "feature input is bound to a different acceptance plan"
+            );
+        }
+        scope::planned_checks(&payload(plan)?)?
+    };
+    Ok(Some(serde_json::to_value(scope::criteria(
+        &brief.title,
+        &brief.acceptance_checks,
+        &plan,
+    ))?))
+}
+
+pub fn check_delivery(
+    job: &Job,
+    snapshot: &Value,
+    result: &mut Value,
+    verdict: &str,
+) -> Result<()> {
+    result
+        .as_object_mut()
+        .context("result must be an object")?
+        .remove(scope::AUDIT);
+    if job.feature.is_none() {
+        return Ok(());
+    }
+    // Derive the contract again from the persisted original brief and exact
+    // input products, rather than accepting a model-supplied replacement.
+    let inputs: Vec<Product> = serde_json::from_value(snapshot["inputs"].clone())?;
+    let criteria = contract(job, &inputs)?.context("missing feature contract")?;
+    let criteria: Vec<scope::Criterion> = serde_json::from_value(criteria)?;
+    match job.kind.as_str() {
+        "planning" => {
+            scope::planned_checks(result)?;
+        }
+        "specification" | "revision" | "review" | "integration" => {
+            let covered = scope::check_coverage(&criteria, &result["scope_checks"])?;
+            if job.kind == "review" && verdict == "approved" {
+                let proposal = payload(one_input(&inputs, &["specification", "revised-work"])?)?;
+                ensure!(
+                    covered && scope::check_coverage(&criteria, &proposal["scope_checks"])?,
+                    "cannot approve a feature with unresolved scope gaps"
+                );
+            }
+            if job.kind == "integration" {
+                ensure!(
+                    covered,
+                    "cannot publish an integration with unresolved scope gaps"
+                );
+                scope::require_sources(&result["scope_checks"])?;
+                result[scope::AUDIT] =
+                    json!({"version":1,"commit":result["commit"],"criteria":criteria});
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -203,9 +315,11 @@ pub fn advance(
             title: "Review the specification independently",
             description: "Check the exact proposed specification against the brief and evidence. Use approved only when it is sufficient, otherwise return changes_requested and precise corrective requirements.",
             output: "approved-specification",
-            needs: vec![],
+            needs: vec![(Existing(producer), "work-graph")],
         };
         if job.key == "approval" {
+            let plan = plan_input(board, lease)?;
+            review.needs = vec![plan.clone()];
             let previous = spec_input(board, lease)?;
             draft = Step {
                 key: "revision",
@@ -213,7 +327,7 @@ pub fn advance(
                 title: "Address the review",
                 description: "Revise the exact previous specification using the review. Include a complete replacement and executable acceptance criteria.",
                 output: "revised-work",
-                needs: vec![previous, (Existing(producer), "review")],
+                needs: vec![previous, (Existing(producer), "review"), plan],
             };
             review.needs.push((Existing(producer), "review"));
         }
@@ -223,6 +337,7 @@ pub fn advance(
         ensure!(verdict == "approved", "invalid review verdict");
         let spec = spec_input(board, lease)?;
         let approval = (Existing(producer), "approved-specification");
+        let plan = plan_input(board, lease)?;
         let mut execution = vec![
             Step {
                 key: "implement",
@@ -230,7 +345,7 @@ pub fn advance(
                 title: "Implement the approved change",
                 description: "Implement only the exact approved specification, including regression tests. Work in this card's checkout and summarize the evidence.",
                 output: "implementation",
-                needs: vec![spec.clone(), approval.clone()],
+                needs: vec![spec.clone(), approval.clone(), plan.clone()],
             },
             Step {
                 key: "integrate",
@@ -238,7 +353,12 @@ pub fn advance(
                 title: "Integrate the implementation",
                 description: "Inspect the combined revision in the separate integration checkout and record its full commit ID.",
                 output: "integrated-revision",
-                needs: vec![(New(0), "implementation"), approval.clone()],
+                needs: vec![
+                    (New(0), "implementation"),
+                    spec.clone(),
+                    approval.clone(),
+                    plan.clone(),
+                ],
             },
             Step {
                 key: "verify",
@@ -246,7 +366,12 @@ pub fn advance(
                 title: "Verify the integrated revision",
                 description: "Run the agreed checks on the exact integration commit. Report commands and limitations. Return failed if the evidence is incomplete.",
                 output: "verification-result",
-                needs: vec![(New(1), "integrated-revision"), spec, approval],
+                needs: vec![
+                    (New(1), "integrated-revision"),
+                    spec,
+                    approval,
+                    plan.clone(),
+                ],
             },
         ];
         if brief.release {
@@ -259,12 +384,30 @@ pub fn advance(
                 needs: vec![
                     (New(1), "integrated-revision"),
                     (New(2), "verification-result"),
+                    plan,
                 ],
             });
         }
         execution
     };
     Ok(Some(create(board, brief, Some(parent), &scope, &steps)?))
+}
+
+fn plan_input(board: &Board, lease: &Claim) -> Result<(SeedTarget, &'static str)> {
+    for input in &lease.inputs {
+        let product = board.get_product(input.product_id)?;
+        if product.name == "work-graph" {
+            let current = board
+                .output(product.card_id, "work-graph")?
+                .context("missing feature plan")?;
+            ensure!(
+                current.id == product.id && current.revision == input.revision,
+                "feature plan was superseded"
+            );
+            return Ok((SeedTarget::Existing(product.card_id), "work-graph"));
+        }
+    }
+    bail!("missing feature plan")
 }
 
 fn spec_input(board: &Board, lease: &Claim) -> Result<(SeedTarget, &'static str)> {
