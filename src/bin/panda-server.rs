@@ -118,8 +118,9 @@ fn board_snapshot(
         cards.push(item);
     }
     let total_cards = all.len();
-    let omitted = total_cards - cards.len();
-    Ok(json!({"cards": cards, "truncated": omitted, "total_cards": total_cards}))
+    let returned_cards = cards.len();
+    let omitted = total_cards - returned_cards;
+    Ok(json!({"cards": cards, "returned_cards": returned_cards, "truncated": omitted, "total_cards": total_cards}))
 }
 
 fn now_seconds() -> Result<i64> {
@@ -673,14 +674,28 @@ mod tests {
         json!("x".repeat(size - 3))
     }
 
+    fn assert_snapshot_counts(result: &Value, returned: u64, total: u64, truncated: u64) {
+        assert_eq!(result["cards"].as_array().unwrap().len() as u64, returned);
+        assert_eq!(result["returned_cards"].as_u64(), Some(returned));
+        assert_eq!(result["total_cards"].as_u64(), Some(total));
+        assert_eq!(result["truncated"].as_u64(), Some(truncated));
+        assert_eq!(total - returned, truncated);
+    }
+
     #[test]
     fn empty_snapshot_uses_real_builder() -> Result<()> {
         let result = board_snapshot(&[], |_, _| unreachable!())?;
-        assert_eq!(
-            result,
-            json!({"cards": [], "truncated": 0, "total_cards": 0})
-        );
-        assert_eq!(result["total_cards"].as_u64(), Some(0));
+        assert_eq!(result["cards"], json!([]));
+        assert_snapshot_counts(&result, 0, 0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_snapshot_reports_returned_count() -> Result<()> {
+        let all = vec![card(1), card(2)];
+        let result = board_snapshot(&all, |c, _| Ok(json!(c.id)))?;
+        assert_eq!(result["cards"], json!([1, 2]));
+        assert_snapshot_counts(&result, 2, 2, 0);
         Ok(())
     }
 
@@ -690,13 +705,12 @@ mod tests {
         let exact = board_snapshot(&all, |c, _| {
             Ok(match c.id {
                 1 => sized(MAX_HISTORY_BYTES - 5),
-                2 => Value::Null, // four serialized bytes plus one
+                2 => json!(true), // four serialized bytes plus one
                 _ => Value::Null,
             })
         })?;
-        assert_eq!(exact["cards"].as_array().unwrap().len(), 2);
-        assert_eq!(exact["truncated"], 1);
-        assert_eq!(exact["total_cards"], 3);
+        assert_eq!(exact["cards"], json!([sized(MAX_HISTORY_BYTES - 5), true]));
+        assert_snapshot_counts(&exact, 2, 3, 1);
         let short = board_snapshot(&all, |c, _| {
             Ok(if c.id == 1 {
                 sized(MAX_HISTORY_BYTES - 4)
@@ -704,13 +718,61 @@ mod tests {
                 Value::Null
             })
         })?;
-        assert_eq!(short["cards"].as_array().unwrap().len(), 1);
-        assert_eq!(short["truncated"], 2);
+        assert_eq!(short["cards"], json!([sized(MAX_HISTORY_BYTES - 4)]));
+        assert_snapshot_counts(&short, 1, 3, 2);
         let err = board_snapshot(&all, |_, _| Ok(sized(MAX_HISTORY_BYTES))).unwrap_err();
         assert!(err.to_string().contains("card exceeds the response limit"));
         let err =
             board_snapshot(&all, |_, _| -> Result<Value> { bail!("render failed") }).unwrap_err();
         assert!(err.to_string().contains("render failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn board_request_serialized_reply_contains_returned_count() -> Result<()> {
+        // board_card's runtime metadata uses a relative database path. Run the
+        // real handler in a child test process with an isolated working directory
+        // rather than changing the process-wide cwd in the parallel test harness.
+        const CHILD: &str = "PANDA_BOARD_REPLY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "tests::board_request_serialized_reply_contains_returned_count",
+                    "--nocapture",
+                ])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "isolated board request test failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let mut server = Server::start(Args {
+            generation: 1,
+            rehearse: false,
+        })?;
+        server.board.create_card(
+            1,
+            "second",
+            Column::Backlog,
+            &Attribution::new("test"),
+        )?;
+        let request = serde_json::to_vec(&Request::Board)?;
+        let reply = server.handle(serde_json::from_slice(&request)?)?;
+        let wire = serde_json::to_vec(&reply)?;
+        assert!(wire.len() <= MAX_REPLY_BYTES);
+        let decoded: Reply = serde_json::from_slice(&wire)?;
+        let Reply::Card(payload) = decoded else {
+            bail!("board request did not return a card payload");
+        };
+        assert_snapshot_counts(&payload, 2, 2, 0);
         Ok(())
     }
 
@@ -724,9 +786,8 @@ mod tests {
         board.create_card(root.id, "later", Column::Backlog, &actor)?;
         assert_eq!(board.cards()?.len(), 2);
         let result = board_snapshot(&all, |c, _| card_value(c))?;
-        assert_eq!(result["total_cards"], 1);
-        assert_eq!(result["truncated"], 0);
-        assert_eq!(result["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(result["cards"][0]["id"], root.id);
+        assert_snapshot_counts(&result, 1, 1, 0);
         Ok(())
     }
 }
