@@ -33,6 +33,9 @@ try:
         print(json.dumps(value), flush=True)
         if request == 'Admit':
             admitted = True
+        if admitted and mode == 'exit-on-trigger' and os.path.exists(
+                os.path.join(os.path.dirname(real_server), 'end-trial')):
+            break
         if isinstance(request, dict) and 'Edit' in request and admitted and mode == 'exit-after-edit':
             break
 finally:
