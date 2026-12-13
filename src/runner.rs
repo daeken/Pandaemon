@@ -27,7 +27,7 @@ impl std::fmt::Display for ExecutionStage {
 }
 impl std::error::Error for ExecutionStage {}
 
-fn execution_diagnostic(error: &anyhow::Error) -> String {
+pub(crate) fn execution_diagnostic(error: &anyhow::Error) -> String {
     // Never serialize arbitrary errors or their causes into the board or logs.
     if let Some(rejection) = error.downcast_ref::<AuditRejection>() {
         return format!("scope-audit (after model turn): {rejection}");

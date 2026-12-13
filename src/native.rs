@@ -39,7 +39,7 @@ const INSTRUCTIONS: &str = r#"You are a worker in a trusted Git worktree. The us
 Respond ONLY in your final answer, never in commentary or progress updates. Each tool request is itself a final answer: emit it once, then stop. The host accepts one JSON object per turn, with no prose or Markdown fences.
 For a tool call, use exactly one of these objects, with no extra fields:
 {"tool":"list","prefix":"","skip":0} — list paths starting with prefix (use a directory prefix ending in / if helpful); continue with next_skip when present.
-{"tool":"read","path":"relative/file","offset":0} — read a UTF-8 page; offset is a byte offset, not a line number; use next_offset when present.
+{"tool":"read","path":"relative/file","offset":0} — read a UTF-8 page; offset is a byte offset, not a line number; use next_offset when present. Read-only pages include numbered_text with 1-based source line numbers; exclude the number and tab prefix when quoting excerpts.
 In writable mode only:
 {"tool":"create","path":"relative/new-file","text":"contents"} — create a UTF-8 file in an existing tracked directory or at the root.
 {"tool":"replace","path":"relative/file","old":"unique literal text","new":"replacement"} — replace exactly one literal occurrence.
@@ -650,9 +650,20 @@ impl Worktree {
                 while !text.is_char_boundary(end) {
                     end -= 1;
                 }
-                Ok(
-                    json!({"text":&text[offset..end],"next_offset":(end < text.len()).then_some(end)}),
-                )
+                Ok({
+                    let mut result = json!({"text":&text[offset..end],"next_offset":(end < text.len()).then_some(end)});
+                    if !self.writable {
+                        let first = 1 + text[..offset].bytes().filter(|b| *b == b'\n').count();
+                        let numbered = text[offset..end]
+                            .lines()
+                            .enumerate()
+                            .map(|(i, line)| format!("{}\t{}", first + i, line))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        result["numbered_text"] = json!(numbered);
+                    }
+                    result
+                })
             }
             Tool::Create { path, text } => {
                 self.can_write(&path)?;
