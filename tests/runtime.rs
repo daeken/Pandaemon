@@ -439,3 +439,109 @@ fn edited_requirements_fence_active_delivery_and_detect_revision_conflicts() {
         "{error}"
     );
 }
+
+fn created(product: &Value) -> Vec<i64> {
+    let result: Value = serde_json::from_str(product["payload"].as_str().unwrap()).unwrap();
+    serde_json::from_value(result["created_cards"].clone()).unwrap()
+}
+
+#[test]
+fn reusable_feature_expands_at_review_and_keeps_exact_inputs() {
+    let mut s = Server::new();
+    bootstrap(&mut s);
+    let request = json!({"op":"feature","id":"reconcile","title":"Explain waiting operations","actor":"Sera","release":true});
+    let seed = s.agent(request.clone());
+    let plan = seed["planning"].as_i64().unwrap();
+    let other = s
+        .agent(json!({"op":"feature","id":"alerts","title":"Surface lease expiry","actor":"Sera"}));
+    assert_ne!(seed["feature"], other["feature"]);
+    let mut conflict = request.clone();
+    conflict["release"] = false.into();
+    assert!(s.error(Request::Agent(conflict)).contains("already used"));
+    s.restart();
+    assert_eq!(s.agent(request.clone()), seed);
+    let assignment = s.claim(plan);
+    assert_eq!(assignment["job"]["feature"]["title"], request["title"]);
+    let mut forged = request.clone();
+    forged["session"] = assignment["session"].clone();
+    assert!(s.error(Request::Agent(forged)).contains("worker cannot"));
+    let planned = s.deliver(session(&assignment), json!({"summary":"testable plan"}));
+    let initial = created(&planned);
+    assert_eq!(initial.len(), 2);
+    assert!(s.claim(initial[1]).is_null());
+    let draft = deliver_simple(&mut s, initial[0], &[&planned], json!({"summary":"draft"}));
+    let review = deliver_simple(
+        &mut s,
+        initial[1],
+        &[&draft],
+        json!({"summary":"missing case","verdict":"changes_requested"}),
+    );
+    assert_eq!(review["name"], "review");
+    let followup = created(&review);
+    assert_eq!(followup.len(), 2);
+    assert_eq!(s.card(followup[0])["kind"], "revision");
+    assert!(s.claim(followup[1]).is_null());
+    let revision = deliver_simple(
+        &mut s,
+        followup[0],
+        &[&review, &draft],
+        json!({"summary":"complete replacement"}),
+    );
+    s.restart();
+    let yes = deliver_simple(
+        &mut s,
+        followup[1],
+        &[&review, &revision],
+        json!({"summary":"accepted","verdict":"approved"}),
+    );
+    let steps = created(&yes);
+    assert_eq!(steps.len(), 4);
+    for &id in &steps {
+        assert_eq!(s.card(id)["parent_id"], seed["feature"]);
+    }
+    assert!(s.claim(steps[3]).is_null());
+    let implementation = deliver_simple(
+        &mut s,
+        steps[0],
+        &[&revision, &yes],
+        json!({"summary":"changed","commit":COMMIT}),
+    );
+    let integration = deliver_simple(
+        &mut s,
+        steps[1],
+        &[&implementation, &yes],
+        json!({"summary":"combined","commit":COMMIT}),
+    );
+    let verification = deliver_simple(
+        &mut s,
+        steps[2],
+        &[&integration, &revision, &yes],
+        json!({"summary":"checked","verdict":"passed","commit":COMMIT}),
+    );
+    assert_inputs(&s.claim(steps[3]), &[&integration, &verification]);
+    assert_eq!(s.agent(request), seed);
+
+    // A separate feature may pass the first review and stop after verification.
+    let plan = deliver_simple(
+        &mut s,
+        other["planning"].as_i64().unwrap(),
+        &[],
+        json!({"summary":"second plan"}),
+    );
+    let ids = created(&plan);
+    let spec = deliver_simple(
+        &mut s,
+        ids[0],
+        &[&plan],
+        json!({"summary":"second specification"}),
+    );
+    let yes = deliver_simple(
+        &mut s,
+        ids[1],
+        &[&spec],
+        json!({"summary":"approved directly","verdict":"approved"}),
+    );
+    let steps = created(&yes);
+    assert_eq!(steps.len(), 3);
+    assert_inputs(&s.claim(steps[0]), &[&spec, &yes]);
+}

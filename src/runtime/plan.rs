@@ -8,6 +8,8 @@ use panda_board::{
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<feature::Brief>,
     pub key: String,
     pub kind: String,
     pub description: String,
@@ -192,11 +194,12 @@ pub fn bootstrap(board: &mut Board) -> Result<Value> {
     );
     let ids = seed(board, "pandaemon/bootstrap/v1", &cards, &[])?;
     let tx = db.transaction()?;
-    record(&tx, ids[0], &Job { key:"feature".into(), kind:"project".into(), description:"A complete planning, review, implementation, integration, verification and supervised release exercise.".into(), output:String::new() })?;
+    record(&tx, ids[0], &Job { feature:None,key:"feature".into(), kind:"project".into(), description:"A complete planning, review, implementation, integration, verification and supervised release exercise.".into(), output:String::new() })?;
     record(
         &tx,
         ids[1],
         &Job {
+            feature: None,
             key: "plan".into(),
             kind: "planning".into(),
             description: format!(
@@ -211,6 +214,7 @@ pub fn bootstrap(board: &mut Board) -> Result<Value> {
             &tx,
             ids[i + 2],
             &Job {
+                feature: None,
                 key: format!("later-{i}"),
                 kind: "implementation".into(),
                 description: text.to_string(),
@@ -260,6 +264,7 @@ pub fn materialize(board: &mut Board, planner: i64) -> Result<Vec<i64>> {
             &tx,
             id,
             &Job {
+                feature: None,
                 key: step.key.into(),
                 kind: step.kind.into(),
                 output: step.output.into(),

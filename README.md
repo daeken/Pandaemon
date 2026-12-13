@@ -26,6 +26,19 @@ The development wrapper forwards other commands to the local `panda` executable.
 
 Questions start a separate evidence thread. The current client retrieves linked source material and verification records. It does not yet run a full conversational agent. A missed question remains available in the card's history.
 
+## Plan the next feature
+
+Use a stable ID to give the planner a request. Repeating an identical request returns the same cards. A different brief needs a different ID.
+
+```sh
+./scripts/dev.sh feature --id retry-ui --actor Sera --title 'Show the reason and next retry time for waiting work on Mac'
+./scripts/dev.sh work --once
+```
+
+This creates a parent and planning card. The planning result creates a specification and review. A request for changes creates a revision card and a fresh review. Approval creates implementation, integration and verification cards linked to that specification. Each reviewer runs in a separate attempt. New features stop at verification by default. Add `--release` to `feature` to include a server release card, then use `work --self-deploy` to authorize supervised deployment. The worker never advances your main branch. Select the next base explicitly if you want another change to build on a verified commit.
+
+`work` starts or reconnects the development host and runs the foreground worker. It uses the local development repository if present, otherwise the current checkout. Omit `--once` to continue polling. If the process stops, the server keeps the board. Wait for outstanding work to finish before stopping a worker. Check `board` and `history` for waiting reasons and delivery evidence even when a one-shot worker exits successfully.
+
 ## Work the first project
 
 `panda bootstrap` is idempotent. It creates a feature, a planning assignment and seven optional Ideas. Delivering the plan creates the specification, revision request, new definition, approval, implementation, integration, verification and release cards. The starter graph exercises completed-child counts. Implementation waits for the revised definition and an independent affirmative review. A failed verification cannot enable release. The initial graph is a fixture for exercising the whole pipeline. On a checkout that already contains the feature, choose a fresh assignment for further development.

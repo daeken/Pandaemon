@@ -77,6 +77,18 @@ enum Action {
     Workspace(LocalWorkspace),
     /// Show the board.
     Board,
+    /// Plan a new reviewed feature. Reuse its ID to retrieve the same cards.
+    Feature {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        actor: String,
+        /// Include a supervised release after integration and passing verification.
+        #[arg(long)]
+        release: bool,
+    },
     /// Add a child card.
     Add {
         parent: i64,
@@ -412,6 +424,15 @@ fn main() -> Result<()> {
             },
         )?,
         Action::Board => local::board(&home, Request::Board)?,
+        Action::Feature {
+            id,
+            title,
+            actor,
+            release,
+        } => agent(
+            &home,
+            json!({"op":"feature","id":id,"title":title,"actor":actor,"release":release}),
+        )?,
         Action::Add {
             parent,
             title,

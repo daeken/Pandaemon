@@ -572,6 +572,15 @@ fn unattended_worker_drains_bootstrap_graph_through_verified_git_revision() {
     fs::write(&codex, script).unwrap();
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
     h.ok(&["bootstrap"]);
+    let extra = h.ok(&[
+        "feature",
+        "--id",
+        "other",
+        "--title",
+        "Add a test note",
+        "--actor",
+        "Sera",
+    ]);
     let result = h.cmd(&[
         "run",
         "--repo",
@@ -600,6 +609,12 @@ fn unattended_worker_drains_bootstrap_graph_through_verified_git_revision() {
     ] {
         assert_eq!(by_key(key)["column"], "Done", "{board}");
     }
+    let extra_cards = cards
+        .iter()
+        .filter(|c| c["parent_id"] == extra["feature"])
+        .collect::<Vec<_>>();
+    assert_eq!(extra_cards.len(), 6, "{board}");
+    assert!(extra_cards.iter().all(|c| c["column"] == "Done"), "{board}");
     assert_eq!(by_key("release")["column"], "Backlog");
     assert_eq!(by_key("release")["reasons"], serde_json::json!([]));
     let result = h.ok(&["history", &by_key("verify")["id"].to_string()]);

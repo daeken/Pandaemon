@@ -1,6 +1,7 @@
 //! Attempt-scoped local dispatch. A session is a bearer capability returned to
 //! the worker once. Only its digest is stored. No caller-supplied card, worker,
 //! model or generation participates in authorization after the claim.
+mod feature;
 mod plan;
 pub mod recovery;
 
@@ -51,6 +52,7 @@ fn job(db: &Connection, id: i64) -> Result<Job> {
     match encoded {
         Some(s) => Ok(serde_json::from_str(&s)?),
         None => Ok(Job {
+            feature: None,
             key: format!("card-{id}"),
             kind: if id == 1 { "project" } else { "implementation" }.into(),
             description: if id == 1 {
@@ -176,6 +178,7 @@ fn claim(
                 .take(6)
                 .collect();
             context.reverse();
+            feature::check_pair(&task, &inputs)?;
             let snapshot = json!({"skill":skill, "job":task, "card":card, "inputs":inputs,
                 "model":"gpt-6.1-terra","effort":"xhigh","generation":lease.generation});
             db.execute("DELETE FROM runtime_sessions WHERE card_id=?1", [card.id])?;
@@ -224,7 +227,8 @@ fn finish(
         !summary.trim().is_empty() && summary.len() <= 32768 && result.to_string().len() <= 65536,
         "empty or oversized result"
     );
-    let verdict = result["verdict"].as_str().unwrap_or("delivered");
+    let verdict_value = result["verdict"].clone();
+    let verdict = verdict_value.as_str().unwrap_or("delivered");
     let mut output = job.output.as_str();
     let commit = result["commit"].as_str().unwrap_or_default();
     if matches!(
@@ -268,6 +272,11 @@ fn finish(
         "plan" => result["created_cards"] = json!(plan::materialize(board, lease.card_id)?),
         _ => {}
     }
+    if let Some(flow) = &job.feature
+        && let Some(ids) = feature::advance(board, lease, &job, flow, verdict)?
+    {
+        result["created_cards"] = json!(ids);
+    }
     let criteria = serde_json::to_string(&skill)?;
     let product = board.finish(
         lease,
@@ -293,6 +302,13 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let db = database()?;
     let op = msg["op"].as_str().context("operation required")?;
+    if op == "feature" {
+        ensure!(
+            msg.get("session").is_none(),
+            "worker cannot start a project feature"
+        );
+        return feature::start(board, &msg);
+    }
     if op == "claim" {
         return claim(board, &db, &msg, activation, now);
     }

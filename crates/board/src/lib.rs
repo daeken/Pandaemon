@@ -259,6 +259,17 @@ impl Board {
         dependencies: &[SeedDependency],
         attribution: &Attribution,
     ) -> Result<Vec<Card>> {
+        self.seed_graph_with(cards, dependencies, attribution, |_, _| Ok(()))
+    }
+    /// Persist the owning runtime's metadata alongside a graph. The callback
+    /// must only use the supplied transaction and leave its lifecycle to Board.
+    pub fn seed_graph_with(
+        &mut self,
+        cards: &[SeedCard],
+        dependencies: &[SeedDependency],
+        attribution: &Attribution,
+        register: impl FnOnce(&rusqlite::Transaction<'_>, &[Card]) -> Result<()>,
+    ) -> Result<Vec<Card>> {
         ensure!(!attribution.actor.trim().is_empty(), "actor is required");
         for card in cards {
             ensure!(!card.title.trim().is_empty(), "title is required");
@@ -336,6 +347,7 @@ impl Board {
             save_revision(&tx, &card, attribution)?;
             result.push(card);
         }
+        register(&tx, &result)?;
         tx.commit()?;
         Ok(result)
     }

@@ -48,7 +48,17 @@ case "$action" in
     fi
     "$PANDAEMON_CLI" status
     ;;
+  work)
+    repo="$root"
+    if [ -d "$root/.pandaemon/source/.git" ]; then repo="$root/.pandaemon/source"; fi
+    "$root/scripts/dev.sh" start >/dev/null
+    exec "$PANDAEMON_CLI" run --repo "$repo" "$@"
+    ;;
   app)
+    "$root/scripts/dev.sh" start >/dev/null
+    if [ -x "$PANDAEMON_HOME/bin/PandaemonMac" ]; then
+      exec "$PANDAEMON_HOME/bin/PandaemonMac"
+    fi
     exec swift run --package-path mac PandaemonMac
     ;;
   *)
