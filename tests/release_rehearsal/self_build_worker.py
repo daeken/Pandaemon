@@ -11,15 +11,21 @@ if sys.argv[1:] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr)  # provider adapter handshake only
     sys.exit(0)
 
-assert sys.argv[1] == "exec"
-work = json.loads(sys.stdin.read().split("\nWork context:\n", 1)[1])
+preparing = sys.argv[1:] == ["--prepare-result"]
+if preparing:
+    work = json.load(sys.stdin)
+    assert work["job"]["key"] in ("feature-plan", "definition", "approval", "revision")
+else:
+    assert sys.argv[1] == "exec"
+    work = json.loads(sys.stdin.read().split("\nWork context:\n", 1)[1])
 assert "session" not in work
 key = work["job"]["key"]
 fixture = Path(__file__).parent
 config = json.loads((fixture / "worker-config.json").read_text())
 os.environ.update(config["env"])
-output = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
-sandbox = sys.argv[sys.argv.index("--sandbox") + 1]
+if not preparing:
+    output = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
+    sandbox = sys.argv[sys.argv.index("--sandbox") + 1]
 result = {"summary": f"Offline self-build fixture: {key}.", "verdict": "delivered"}
 rule = ("Only direct non-Ideas children add to total. Only Done adds to completed, "
         "regardless of verdict; grandchildren and Ideas contribute neither.")
@@ -52,6 +58,7 @@ elif key == "approval":
                for p in work["inputs"])
     result.update(verdict="approved", scope_checks=checks, summary=rule)
 elif key == "implement":
+    assert config["allow_implementation"], "external worker must not implement in recovery mode"
     assert sandbox == "workspace-write"
     for path in config["count_paths"]:
         corrected = git("show", f"refs/tags/rehearsal-correct:{path}")
@@ -91,4 +98,7 @@ elif key == "verify":
                   "suites passed (wire board and panda-board DB). No Mac or hosted checks.")
 else:
     raise AssertionError(f"Unexpected guarded job: {key}")
-output.write_text(json.dumps(result))
+if preparing:
+    print(json.dumps(result))
+else:
+    output.write_text(json.dumps(result))

@@ -15,6 +15,7 @@ import time
 ROOT = Path(sys.argv[1]).resolve()
 ARCHIVED_SHA = sys.argv[2]
 WITH_MAC = sys.argv[3] == "1"
+WITH_RECOVERY = sys.argv[4] == "1"
 REPO = ROOT / "repo"
 HOME = ROOT / "panda-home"
 TARGET = ROOT / "target"
@@ -42,8 +43,32 @@ def stop_group(process):
     process.wait(timeout=10)
 
 
-def run(*args, cwd=ROOT, timeout=60, log=None, input=None, keep_stdout=False):
-    with subprocess.Popen(args, cwd=cwd, text=True, start_new_session=True,
+class Supervisor:
+    def __init__(self, log):
+        self.log = log
+        self.start()
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [BIN / "panda-supervisor", "--home", HOME, "--readiness-ms", "8000",
+             "--probe-ms", "250", "--trial-ms", "4500"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
+            start_new_session=True,
+        )
+
+    def poll(self):
+        return self.process.poll()
+
+    def stop(self):
+        stop_group(self.process)
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+
+def run(*args, cwd=ROOT, timeout=60, log=None, input=None, keep_stdout=False, env=None):
+    with subprocess.Popen(args, cwd=cwd, text=True, start_new_session=True, env=env,
                           stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                           stdout=log if log and not keep_stdout else subprocess.PIPE,
                           stderr=log if log else subprocess.PIPE) as process:
@@ -221,6 +246,7 @@ def prepare():
     (ROOT / "self_build_worker.py").chmod(0o700)
     (ROOT / "worker-config.json").write_text(json.dumps({
         "count_paths": list(COUNT_PATCHES),
+        "allow_implementation": not WITH_RECOVERY,
         "env": {k: v for k, v in os.environ.items()
                 if k == "PATH" or k.startswith(("CARGO_", "GIT_"))},
     }))
@@ -228,7 +254,156 @@ def prepare():
     return base, prior_binary, bad_sha, bad_binary
 
 
-def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
+def build_native_writer():
+    with (ROOT / "native-build.log").open("w") as log:
+        messages = run("cargo", "test", "--offline", "--locked", "--lib", "--no-run",
+                       "--message-format=json,json-render-diagnostics", cwd=REPO, timeout=900,
+                       log=log, keep_stdout=True)
+    [writer] = [Path(m["executable"]) for m in map(json.loads, messages.splitlines())
+                if m["reason"] == "compiler-artifact" and m.get("executable")
+                and m["target"]["name"] == "pandaemon" and m["profile"]["test"]]
+    return writer
+
+
+def rejected(*args, message, env=None):
+    response = subprocess.run([BIN / "panda", "--home", HOME, *map(str, args)], cwd=ROOT,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              env=env, timeout=30)
+    assert response.returncode > 0 and message in response.stderr, response.stderr
+    return message
+
+
+def recover_implementation(sup, initial, base, feature_id, writer_binary):
+    # Exercise the same deliberately adverse review/approval graph as ordinary
+    # mode without letting an external runner claim and complete implementation.
+    for key in ("feature-plan", "definition", "approval", "revision", "approval"):
+        [card] = [c for c in cli("board")["cards"] if c["key"] == key and c["parent_id"] == feature_id
+                  and c["column"] == "Backlog" and c["reasons"] == []]
+        ticket = ROOT / "preparation-ticket"
+        assignment = cli("next", "--card", card["id"], "--ticket", ticket, "--worker", "terra-local")
+        assert assignment["card"]["id"] == card["id"]
+        result = ROOT / "preparation-result.json"
+        result.write_text(run(ROOT / "self_build_worker.py", "--prepare-result", input=json.dumps(assignment)))
+        cli("deliver", "--ticket", ticket, "--file", result)
+        ticket.unlink()
+
+    card = keyed(cli("board"), "implement")
+    card_id = card["id"]
+    ticket = ROOT / "implementation-ticket"
+    assignment = cli("next", "--card", card_id, "--ticket", ticket, "--worker", "terra-local")
+    (ROOT / "native-turns.json").write_text(json.dumps({
+        "base": base, "assignment": assignment,
+        "turns": [{"tool": "replace", "path": path, "old": old, "new": good}
+                  for path, (good, old) in COUNT_PATCHES.items()],
+    }))
+    workdir = HOME / "workspaces" / f"card-{card_id}"
+    path = workdir / "worktree"
+    marker = HOME / "runner-pending" / str(card_id)
+    stale_result = ROOT / "stale-result.json"
+    stale_result.write_text(json.dumps({"summary": "must not deliver", "commit": base}))
+    stale_args = ("deliver", "--ticket", ticket, "--file", stale_result)
+    # Resume deliberately rejects all ambient GIT_*; HOME remains empty and
+    # the wrapper still denies network and reads of the operator configuration.
+    resume_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def resume_args(commit):
+        return ("resume-implementation", "--card", card_id, "--feature-card", feature_id,
+                "--repo", REPO, "--base", base, "--commit", commit, "--confirm-reviewed",
+                "--summary", "Reviewed the exact two count fixes against the approved scope; tests pending.")
+
+    def review_retained_diff():
+        assert git("rev-parse", "HEAD", cwd=path) == base
+        assert git("diff", "--cached", "--name-only", cwd=path) == ""
+        status = git_bytes("status", "--porcelain", "--untracked-files=all", cwd=path).decode().splitlines()
+        assert status == [f" M {p}" for p in sorted(COUNT_PATCHES)], status
+        for name in COUNT_PATCHES:
+            assert (path / name).read_bytes() == git_bytes("show", f"rehearsal-correct:{name}")
+
+    progress(f"Interrupting native implementation card #{card_id} after real file-tool edits")
+    with (ROOT / "native-writer.log").open("w+") as log:
+        writer = subprocess.Popen(
+            [writer_binary, "--ignored", "--exact", "runner::self_build_recovery::interrupted_writer", "--nocapture"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env=os.environ | {"PANDA_SELF_BUILD_RECOVERY_ROOT": str(ROOT)}, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not (ROOT / "native-edited").exists():
+                assert writer.poll() is None, "native test writer exited before acknowledging the edits"
+                assert time.monotonic() < deadline, "native test writer did not acknowledge the edits"
+                time.sleep(0.05)
+            review_retained_diff()
+            marker_bytes = marker.read_bytes()
+            assert marker_bytes.endswith(f"native-implementation-v1:1:{assignment['card']['revision']}:{base}\n".encode())
+            active = history(card_id)
+            [original] = active["attempts"]
+            assert original["generation"] == 1 and not original["ended"] and active["products"] == []
+            sup.restart()
+            restarted = wait("supervised implementation fence", lambda s: s["phase"] == "running"
+                             and s["generation"] > initial["generation"], sup)
+            assert restarted["confirmed"] == initial["confirmed"] and restarted["pid"] != initial["pid"]
+            fenced = history(card_id)
+            assert fenced["card"]["column"] == "Backlog" and fenced["products"] == []
+            assert fenced["attempts"] == [original | {"ended": True}]
+            [interrupted] = [e for e in fenced["events"] if e["kind"] == "interrupted"]
+            assert interrupted["attempt_id"] == f"{card_id}:1" and interrupted["payload"]["unresolved"] == []
+            stale_denial = rejected(*stale_args, message="unknown or fenced session")
+            assert writer.poll() is None
+            # The validly shaped placeholder SHA must never be examined while
+            # the writer owns the real lock. No state/marker may change.
+            lock_denial = rejected(*resume_args("a" * len(base)), message="writer has not exited", env=resume_env)
+            assert history(card_id) == fenced and marker.read_bytes() == marker_bytes
+        except BaseException:
+            log.seek(0)
+            progress(log.read()[-10000:])
+            raise
+        finally:
+            stop_group(writer)
+    assert writer.returncode == -signal.SIGKILL
+    try:
+        os.killpg(writer.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("fenced native writer process group survived shutdown")
+
+    review_retained_diff()
+    git("add", "--", *COUNT_PATCHES, cwd=path)
+    git("commit", "-qm", "Reviewed retained direct-child count fixes", cwd=path)
+    commit = git("rev-parse", "HEAD", cwd=path)
+    assert git("rev-list", "--parents", "-n1", commit, cwd=path) == f"{commit} {base}"
+    assert not git("diff", "--exit-code", "rehearsal-correct", commit, cwd=path)
+    registration = json.loads((workdir / "registration.json").read_text())
+    git("update-ref", registration["git_ref"], commit, base, cwd=path)
+    receipt = json.loads(run(BIN / "panda", "--home", HOME, *map(str, resume_args(commit)), env=resume_env))
+    done = history(card_id)
+    first, second = done["attempts"]
+    [recovered] = done["products"]
+    assert done["card"]["column"] == "Done"
+    assert receipt == {"card": card_id, "feature_card": feature_id, "commit": commit,
+                       "product_id": recovered["id"], "product_revision": recovered["revision"]}
+    assert first == original | {"ended": True} and second["generation"] == 2 and second["ended"]
+    assert first["inputs"] == second["inputs"] == recovered["inputs"]
+    assert recovered["creator"] == "panda-resume-implementation"
+    assert payload(recovered)["commit"] == commit
+    assert payload(recovered)["recovery"] == {"version": 1, "method": "operator-reviewed-retained-commit",
+                                              "base": base, "original_generation": 1}
+    assert not marker.exists()
+    assert (HOME / "runner-pending-archive" / f"{card_id}-2-{commit}").read_bytes() == marker_bytes
+    assert rejected(*stale_args, message=stale_denial) == stale_denial and history(card_id) == done
+    ticket.unlink()
+    return restarted, {"history_after_fence": fenced, "history_after_resume": done,
+                       "resume_receipt": receipt,
+                       "writer_exit": writer.returncode, "writer_group_gone": True,
+                       "marker_archived": marker_bytes.decode(), "stale_denial": stale_denial,
+                       "lock_denial": lock_denial}
+
+
+def git_bytes(*args, cwd=REPO):
+    return subprocess.check_output(["git", *args], cwd=cwd, timeout=30)
+
+
+def rehearse(sup, base, prior_binary, bad_sha, bad_binary, writer_binary):
     wait("supervisor startup", lambda s: s["supervisor_running"], sup)
     prior = install(prior_binary, "prior", base)
     initial = wait("prior activation", lambda s: s["phase"] == "running"
@@ -239,6 +414,10 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
                   "--actor", "Fixture", "--release")
     for i in range(7):
         add(1, f"Root Idea {i + 1}", "ideas")
+    recovery = None
+    if writer_binary:
+        initial, recovery = recover_implementation(sup, initial, base, feature["feature"], writer_binary)
+    active_generation = initial["generation"]
     progress("Running guarded work graph and verifying the exact integrated count fix")
     try:
         with (ROOT / "worker.log").open("w") as log:
@@ -274,6 +453,22 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     assert pin(integration) in verification["inputs"] and pin(review) in verification["inputs"]
     assert payload(verification)["commit"] == sha and payload(verification)["verdict"] == "passed"
     assert git("diff", "--name-only", base, sha).splitlines() == sorted(COUNT_PATCHES)
+    if recovery:
+        recovered_implementation, = recovery["history_after_resume"]["products"]
+        assert product(graph, "implement", "implementation") == recovered_implementation
+        assert pin(recovered_implementation) in integration["inputs"]
+        assert {p["product_id"] for p in integration["inputs"]} == {
+            p["id"] for p in (plan, definition, review, recovered_implementation)}
+        integrated_path = HOME / "workspaces" / f"card-{integration['card_id']}" / "worktree"
+        verified_path = HOME / "workspaces" / "revisions" / sha / f"card-{verification['card_id']}" / "worktree"
+        assert git("rev-list", "--parents", "-n1", sha, cwd=integrated_path) == f"{sha} {base}"
+        assert sha != payload(recovered_implementation)["commit"]
+        assert not git("diff", "--exit-code", payload(recovered_implementation)["commit"], sha)
+        for checkout in (integrated_path, verified_path):
+            assert git("rev-parse", "HEAD", cwd=checkout) == sha
+            assert not git("status", "--porcelain", "--untracked-files=all", cwd=checkout)
+        recovery["readmitted_generation"] = active_generation
+
 
     idea = add(feature_id, "Idea excluded from direct count", "ideas")["id"]
     challenge_id = challenge["card_id"]
@@ -290,7 +485,7 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     progress(f"Deploying real broken server {bad_sha}; observing trial and automatic rollback")
     bad = install(bad_binary, "trial-fault", bad_sha, release_id)
     trial = wait("bad live trial", lambda s: s["phase"] == "trial" and s["pending"] == bad["id"], sup)
-    assert trial["generation"] == initial_generation + 1
+    assert trial["generation"] == active_generation + 1
     assert trial["pid"] != initial["pid"]
     recovered = wait("automatic rollback and import", running(bad["id"]), sup)
     failure = recovered["deployments"][bad["id"]]
@@ -298,7 +493,7 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
     assert failure["outcome"] == "failed", failure
     assert failure["reason"] == "scheduler failed to advance for three probes", failure
     assert failure["release"]["sha256"] in recovered["rejected"]
-    assert recovered["generation"] == initial_generation + 2
+    assert recovered["generation"] == active_generation + 2
     assert recovered["confirmed"] == prior["release"] and recovered["pid"] != trial["pid"]
     after_rollback = cli("board")
     assert after_rollback == before
@@ -388,6 +583,7 @@ def rehearse(sup, base, prior_binary, bad_sha, bad_binary):
                          failure, success)
     return {
         "archive_revision": ARCHIVED_SHA, "rustc": run("rustc", "--version").strip(),
+        **({"implementation_recovery": recovery} if recovery else {}),
         "generations": {"prior": initial_generation, "bad_trial": trial["generation"],
                         "recovered": recovered["generation"], "shipped": shipped["generation"]},
         "prior": initial["deployments"][prior["id"]], "failure": failure, "success": success,
@@ -458,20 +654,18 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     harness = build_mac() if WITH_MAC else None
     builds = prepare()
+    writer_binary = build_native_writer() if WITH_RECOVERY else None
     with (ROOT / "supervisor.log").open("w+") as log:
-        sup = subprocess.Popen([BIN / "panda-supervisor", "--home", HOME,
-                                "--readiness-ms", "8000", "--probe-ms", "250", "--trial-ms", "4500"],
-                               cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                               start_new_session=True)
+        sup = Supervisor(log)
         try:
-            evidence = rehearse(sup, *builds)
+            evidence = rehearse(sup, *builds, writer_binary)
         except BaseException:
             log.seek(0)
             progress(log.read()[-10000:])
             raise
         finally:
             # There is no service registration; stop only this private process group.
-            stop_group(sup)
+            sup.stop()
         if harness is not None:
             evidence["mac_offscreen"] = rehearse_mac(harness)
         print(json.dumps(evidence, indent=2, sort_keys=True))

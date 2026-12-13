@@ -2,12 +2,17 @@
 # Real Pandaemon server builds. See tests/release_rehearsal/self-build.md.
 set -euo pipefail
 with_mac=0
-if [[ ${1:-} == --with-mac ]]; then
-    with_mac=1
+with_recovery=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-mac) with_mac=1 ;;
+        --with-recovery) with_recovery=1; with_mac=1 ;;
+        *) break ;;
+    esac
     shift
-fi
+done
 if [[ $# -lt 2 || $# -gt 3 || $(/usr/bin/uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]]; then
-    echo 'usage (macOS): bash scripts/tests/offline-self-build-rehearsal.sh [--with-mac] TOOLCHAIN_BIN CARGO_REGISTRY [REV]' >&2
+    echo 'usage (macOS): bash scripts/tests/offline-self-build-rehearsal.sh [--with-mac | --with-recovery] TOOLCHAIN_BIN CARGO_REGISTRY [REV]' >&2
     exit 2
 fi
 operator_home=$(cd "$HOME" && pwd -P)
@@ -51,8 +56,13 @@ common='(version 1)
 archive_git=("${clean[@]}" /usr/bin/sandbox-exec -D "RUN=$root" -p "$common"
     /usr/bin/git --no-replace-objects -c core.attributesFile=/dev/null -C "$source_root")
 revision=$("${archive_git[@]}" rev-parse --verify --end-of-options "${3:-HEAD}^{commit}")
-"${archive_git[@]}" archive --format=tar "$revision" -- Cargo.toml Cargo.lock .gitignore \
-    src crates skills .github/workflows/verify-integration.yml tests/completed_children.rs > "$root/source.tar"
+source_paths=(Cargo.toml Cargo.lock .gitignore src crates skills
+    .github/workflows/verify-integration.yml tests/completed_children.rs)
+if (( with_recovery )); then
+    # The native writer is built as a lib test; this is a cfg(test) module input.
+    source_paths+=(tests/fixtures/transition_fault_hook.rs)
+fi
+"${archive_git[@]}" archive --format=tar "$revision" -- "${source_paths[@]}" > "$root/source.tar"
 mac_policy=
 if (( with_mac )); then
     "${archive_git[@]}" archive --format=tar "$revision" -- mac/Sources tests/release_rehearsal/mac_offscreen.swift > "$root/mac.tar"
@@ -65,6 +75,6 @@ fi
         (require-not (subpath (param \"TOOLCHAIN\")))))
     (deny file-read* (subpath (param \"SOURCE\")))
     $mac_policy" \
-    /usr/bin/python3 -I "$root/self_build.py" "$root" "$revision" "$with_mac" &
+    /usr/bin/python3 -I "$root/self_build.py" "$root" "$revision" "$with_mac" "$with_recovery" &
 driver=$!
 wait "$driver"
