@@ -13,7 +13,7 @@ This draft records the agreed product direction. The release protocol, storage l
 Give Pandaemon one real change to itself, such as adding a count of blocked descendants to a board. Start from a feature card on the built-in **Pandaemon** project.
 
 1. A planning card creates the work graph. A specification and independent review settle what counts as blocked. Deliberately request one revision. Implementation must wait for the approved revision.
-2. A native implementation agent works in its own marked worktree. Interrupt it after it writes a file. Restart the service, confirm the previous writer has stopped, and recover the exact retained work. An operator reviews and explicitly consents to delivering a commit on the original base; there is no automatic replay. A stale worker must be unable to publish.
+2. An implementation agent works in its own worktree. Interrupt it after it writes a file. Restart the service, recover that work and finish the card. A stale worker must be unable to publish.
 3. A separate integration card combines the approved work. Verification checks the exact combined revision. A release card submits that build to the local supervisor.
 4. Exercise a deliberately broken build first. The previous release must recover without help from Marten, Sera, the SwiftUI app or a functioning API in the broken build. The board must show the failure and link to diagnostics.
 5. Deploy the working build. Open the same board in the Mac app, see the new count, and ask the closed implementation card why a particular descendant counted. Its answer must point back to the reviewed definition and the verification evidence.
