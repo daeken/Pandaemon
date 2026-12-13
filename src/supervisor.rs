@@ -35,12 +35,12 @@ struct Supervisor {
 
 /// Only an advisory lock released by the actual server proves that the
 /// previous writer is gone. Never kill a PID read back from the journal.
-fn wait_for_writer(data: &Path, timeout: Duration) -> Result<()> {
+fn wait_for_writer(data: &Path, timeout: Duration) -> Result<File> {
     let lock = lock_file(&data.join("writer.lock"))?;
     let deadline = Instant::now() + timeout;
     loop {
         match lock.try_lock() {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(lock),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => sleep(POLL),
             Err(e) => return Err(e).context("cannot establish exclusive writer ownership"),
         }
@@ -59,12 +59,30 @@ fn diagnose(home: &Path, log: &str, reason: &str) {
     }
 }
 
-fn reconcile(j: &mut Journal) -> Option<(String, String)> {
+fn restore_starting_trial(home: &Path, j: &Journal, timeout: Duration) -> Result<()> {
+    let receipt = j
+        .pending()
+        .filter(|r| r.outcome == Outcome::Pending)
+        .context("no pending receipt for pre-admission restore")?;
+    snapshot::restore(home, &receipt.id, |owner| wait_for_writer(owner, timeout))
+}
+
+fn reconcile(j: &mut Journal, restored: Option<Result<()>>) -> Option<(String, String)> {
+    let mut reason = format!("supervisor interrupted during {:?}", j.phase);
+    if let Some(restored) = restored {
+        match restored {
+            Ok(()) => reason.push_str("; restored the pre-admission backup"),
+            Err(error) => {
+                reason.push_str(&format!("; pre-admission restore refused: {error:#}"));
+                j.phase = Phase::Recovery;
+                j.last_error = Some(reason.clone());
+            }
+        }
+    }
     let mut failure = None;
     if let Some(receipt) = j.pending()
         && receipt.outcome == Outcome::Pending
     {
-        let reason = format!("supervisor interrupted during {:?}", j.phase);
         failure = Some((receipt.log.clone(), reason.clone()));
         j.reject(reason, true);
     }
@@ -93,10 +111,21 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
             Err(err) => return Err(err).context("supervisor already running"),
         }
     }
-    for dir in ["data", "logs", "clients", "backups"] {
+    for dir in ["logs", "clients", "backups"] {
         fs::create_dir_all(home.join(dir))?;
     }
-    if let Some((log, reason)) = change(&home, |j| Ok(reconcile(j)))? {
+    let initial = releases::read(&home)?;
+    // Do not manufacture a fresh data directory in the gap between the two
+    // restore renames (or on restart after a failed restore).
+    let restored = if initial.phase == Phase::StartingTrial {
+        Some(restore_starting_trial(&home, &initial, timing.readiness))
+    } else {
+        if initial.phase != Phase::Recovery {
+            fs::create_dir_all(home.join("data"))?;
+        }
+        None
+    };
+    if let Some((log, reason)) = change(&home, |j| Ok(reconcile(j, restored)))? {
         diagnose(&home, &log, &reason);
     }
     let mut supervisor = Supervisor {
@@ -124,6 +153,7 @@ pub fn run(home: PathBuf, timing: Timing) -> Result<()> {
                 supervisor.failed_trial(
                     state.pending().context("missing trial receipt")?,
                     reason,
+                    true,
                     true,
                 )?;
             } else {
@@ -314,7 +344,10 @@ impl Supervisor {
                 .get_mut(&receipt.id)
                 .context("missing receipt")?
                 .outcome = Outcome::Pending;
-            j.phase = Phase::Rehearsing;
+            // A failed or interrupted repair must not reopen the old data.
+            if state.phase != Phase::Recovery {
+                j.phase = Phase::Rehearsing;
+            }
             Ok(())
         })?;
         if self.live.is_none()
@@ -322,17 +355,48 @@ impl Supervisor {
         {
             return self.recovery(format!("ownership uncertain: {e:#}"));
         }
+        let can_resume = state.phase != Phase::Recovery;
         if let Err(e) = self.rehearse(state, receipt, &log) {
-            return self.failed_trial(receipt, format!("rehearsal failed: {e:#}"), true);
+            return self.failed_trial(
+                receipt,
+                format!("rehearsal failed: {e:#}"),
+                true,
+                can_resume,
+            );
         }
-        if let Err(e) = self.prepare(receipt) {
-            return self.failed_trial(receipt, format!("preparation failed: {e:#}"), false);
+        if can_resume && let Err(e) = self.prepare(receipt) {
+            return self.failed_trial(
+                receipt,
+                format!("preparation failed: {e:#}"),
+                false,
+                can_resume,
+            );
         }
         if let Err(e) = wait_for_writer(&self.home.join("data"), self.timing.readiness) {
             return self.recovery(format!("ownership uncertain: {e:#}"));
         }
         if let Err(e) = self.activate(&receipt.release, &log, true) {
-            return self.failed_trial(receipt, format!("trial startup failed: {e:#}"), true);
+            let state = releases::read(&self.home)?;
+            let mut reason = format!("trial startup failed: {e:#}");
+            let resume = match state.phase {
+                Phase::StartingTrial => {
+                    match restore_starting_trial(&self.home, &state, self.timing.readiness) {
+                        Ok(()) => {
+                            reason.push_str("; restored the pre-admission backup");
+                            true
+                        }
+                        Err(error) => {
+                            reason.push_str(&format!("; pre-admission restore refused: {error:#}"));
+                            false
+                        }
+                    }
+                }
+                // Admit may have been sent even if its reply was lost. Never
+                // replace state after recording the durable Trial intent.
+                Phase::Trial => true,
+                _ => can_resume,
+            };
+            return self.failed_trial(receipt, reason, true, resume);
         }
         Ok(())
     }
@@ -382,21 +446,29 @@ impl Supervisor {
                 j.phase = Phase::Preparing;
                 Ok(())
             })?;
-            let backups = self.home.join("backups");
-            let tmp = tempfile::tempdir_in(&backups)?;
-            snapshot::capture(&self.home.join("data"), tmp.path())?;
-            fs::rename(tmp.path(), backups.join(&receipt.id))?;
-            File::open(backups)?.sync_all()?;
+            snapshot::publish(
+                &self.home.join("data"),
+                &self.home.join("backups"),
+                &receipt.id,
+            )?;
             drop(drained);
         }
         Ok(())
     }
 
-    fn failed_trial(&mut self, receipt: &Receipt, reason: String, quarantine: bool) -> Result<()> {
+    fn failed_trial(
+        &mut self,
+        receipt: &Receipt,
+        reason: String,
+        quarantine: bool,
+        resume: bool,
+    ) -> Result<()> {
         diagnose(&self.home, &receipt.log, &reason);
         change(&self.home, |j| {
             j.reject(reason, quarantine);
-            j.phase = if self.live.is_some() {
+            j.phase = if !resume {
+                Phase::Recovery
+            } else if self.live.is_some() {
                 Phase::Running
             } else {
                 Phase::Idle
@@ -404,8 +476,11 @@ impl Supervisor {
             j.pid = self.live.as_ref().map(Server::pid);
             Ok(())
         })?;
-        // In particular, do not restore the pre-trial snapshot here. A live
-        // trial may already have acknowledged edits to the current database.
+        // This shared path never restores state. A live trial may already
+        // have acknowledged edits to the current database.
         self.resume()
     }
 }
+
+#[cfg(test)]
+mod storage_tests;
