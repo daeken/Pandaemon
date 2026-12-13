@@ -186,6 +186,21 @@ enum Action {
         #[arg(long)]
         promote: bool,
     },
+    /// Audit and deliver one interrupted integration from its retained checkout. Never promotes.
+    ResumeIntegration {
+        #[arg(long, value_parser = clap::value_parser!(i64).range(2..))]
+        card: i64,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(2..))]
+        feature_card: i64,
+        #[arg(long)]
+        repo: PathBuf,
+        /// Exact parent of both the implementation and the integration (full SHA).
+        #[arg(long)]
+        base: String,
+        /// Exact retained integration revision (full SHA).
+        #[arg(long)]
+        commit: String,
+    },
     /// Run the native worker with Pandaemon credentials.
     Run {
         /// Submit a verified release through the local supervisor when all active work drains.
@@ -585,6 +600,24 @@ fn main() -> Result<()> {
                 "hosted verification failed; nothing was promoted"
             );
             return Ok(());
+        }
+        Action::ResumeIntegration {
+            card,
+            feature_card,
+            repo,
+            base,
+            commit,
+        } => {
+            let delivery = pandaemon::resume_integration::run(
+                &home,
+                &repo,
+                card,
+                feature_card,
+                &base,
+                &commit,
+            )?;
+            json!({"card":card,"feature_card":feature_card,"commit":commit,
+                "product_id":delivery.id,"product_revision":delivery.revision,"promoted":false})
         }
         Action::Run {
             self_deploy,

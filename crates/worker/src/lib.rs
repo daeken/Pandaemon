@@ -143,7 +143,7 @@ impl Workspace {
         let dir = root.join(format!("card-{card}"));
         fs::create_dir_all(&dir)?;
         sync_dir(&root)?;
-        let _guard = lock(&dir)?;
+        let guard = lock(&dir)?;
         let ops = dir.join("operations");
         fs::create_dir_all(&ops)?;
         let path = dir.join("worktree");
@@ -230,7 +230,69 @@ impl Workspace {
         if !workspace.has_pending()? {
             workspace.update_ref()?;
         }
+        guard.unlock()?;
         Ok(workspace)
+    }
+
+    /// Borrow an existing, active workspace under its operation lock, without
+    /// creating a worktree, repairing a ref, or reconciling pending operations.
+    pub fn with_retained<T>(
+        root: &Path,
+        repo: &Path,
+        card: i64,
+        base: &str,
+        use_workspace: impl FnOnce(&Path, &str) -> Result<T>,
+    ) -> Result<T> {
+        let dir = root.join(format!("card-{card}"));
+        let path = dir.join("worktree");
+        for path in [root, &dir, &path, &dir.join("operations")] {
+            ensure!(
+                fs::symlink_metadata(path)?.is_dir() && path.canonicalize()? == path,
+                "retained workspace directory is not canonical"
+            );
+        }
+        let lock_path = dir.join("lock");
+        ensure!(
+            fs::symlink_metadata(&lock_path)?.is_file(),
+            "invalid workspace lock"
+        );
+        let guard = OpenOptions::new().read(true).write(true).open(lock_path)?;
+        guard
+            .try_lock()
+            .context("retained workspace operation lock unavailable")?;
+        let result = (|| {
+            let registration = dir.join("registration.json");
+            ensure!(
+                fs::symlink_metadata(&registration)?.is_file(),
+                "invalid workspace registration"
+            );
+            let reg: Registration = read_json(&registration)?;
+            let expected_ref = format!(
+                "refs/pandaemon/workspaces/{}/{card}",
+                hash(root.as_os_str().as_encoded_bytes())
+            );
+            ensure!(
+                reg.active
+                    && reg.repo == repo
+                    && reg.common_dir == common_dir(repo)?
+                    && reg.card == card
+                    && reg.base == base
+                    && reg.base_commit == base
+                    && reg.git_ref == expected_ref
+                    && common_dir(&path)? == reg.common_dir,
+                "retained workspace registration does not match repository, card, or base"
+            );
+            let workspace = Self {
+                path,
+                dir,
+                repo: repo.to_owned(),
+                git_ref: reg.git_ref,
+            };
+            workspace.ready()?;
+            use_workspace(&workspace.path, &workspace.git_ref)
+        })();
+        guard.unlock()?;
+        result
     }
 
     pub fn path(&self) -> &Path {
@@ -434,7 +496,7 @@ impl Workspace {
     /// Explicitly integrate one commit. Conflicts remain in the worktree for
     /// the caller to resolve; this never changes another branch automatically.
     pub fn cherry_pick(&self, revision: &str) -> Result<String> {
-        let _guard = lock(&self.dir)?;
+        let guard = lock(&self.dir)?;
         self.ready()?;
         let status = git(
             &self.path,
@@ -469,6 +531,7 @@ impl Workspace {
         )?;
         let head = git(&self.path, &["rev-parse", "HEAD"])?;
         self.update_ref()?;
+        guard.unlock()?;
         Ok(head)
     }
 
