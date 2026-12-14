@@ -19,6 +19,12 @@ edition = "2024"
 license = "MIT"
 default-run = "panda"
 
+# The regression executable doubles as the staged candidate, so it provides
+# an entry point for the real server instead of routing argv through libtest.
+[[test]]
+name = "scheduler_stall"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

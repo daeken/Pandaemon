@@ -15,6 +15,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+#[path = "../../tests/fixtures/scheduler_stop.rs"]
+mod scheduler_stop;
+
 const MAX_REPLY_BYTES: usize = 900_000;
 const MAX_HISTORY_BYTES: usize = 384_000;
 const MAX_HISTORY_ITEMS: usize = 24;
@@ -363,6 +367,13 @@ impl Server {
             .spawn(move || {
                 let mut tick = 0u64;
                 while let Ok(reply) = recv.recv() {
+                    #[cfg(test)]
+                    if scheduler_stop::armed() {
+                        // Close the scheduler's inbox before the fault gate's reply
+                        // sender drops, so the next real probe cannot enqueue work.
+                        drop(recv);
+                        break;
+                    }
                     let Some(next) = tick.checked_add(1) else {
                         break;
                     };
@@ -516,6 +527,10 @@ impl Server {
                 ))
             }
             Request::Board => {
+                #[cfg(test)]
+                if self.admitted {
+                    scheduler_stop::before_board(&self.scheduler)?;
+                }
                 let now = now_seconds()?;
                 let all = self.board.cards()?;
                 Ok(Reply::Card(board_snapshot(&all, |card, counts| {
