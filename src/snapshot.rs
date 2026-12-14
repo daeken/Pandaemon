@@ -87,13 +87,24 @@ fn transcripts(live: &Path) -> Result<Vec<Transcript>> {
     Ok(result)
 }
 
-fn backup_database(live: &Path, destination: &Path) -> Result<()> {
+fn backup_database(
+    live: &Path,
+    destination: &Path,
+    #[cfg(test)] fault: Option<BackupFault>,
+) -> Result<()> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let source =
         Connection::open_with_flags(live, flags).context("open live database read-only")?;
     source.busy_timeout(Duration::from_millis(100))?;
     let mut target = Connection::open(destination).context("create snapshot database")?;
     target.busy_timeout(Duration::from_millis(100))?;
+    #[cfg(test)]
+    if let Some(BackupFault::SqlitePageLimit(pages)) = fault {
+        // Only this private destination connection is capped, never the source.
+        let actual: u32 =
+            target.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
+        assert_eq!(actual, pages);
+    }
     {
         let backup = Backup::new(&source, &mut target)?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -145,7 +156,7 @@ pub fn capture(live: &Path, destination: &Path) -> Result<()> {
 fn capture_inner(
     live: &Path,
     destination: &Path,
-    #[cfg(test)] fail_write: Option<i32>,
+    #[cfg(test)] fault: Option<BackupFault>,
 ) -> Result<()> {
     require_dir(live)?;
     require_dir(destination)?;
@@ -179,6 +190,8 @@ fn capture_inner(
         backup_database(
             &source_path.join("board.sqlite"),
             &destination.join("board.sqlite"),
+            #[cfg(test)]
+            fault,
         )?;
     }
     if !captured.is_empty() {
@@ -194,7 +207,7 @@ fn capture_inner(
             check_entry(&transcript.path, false)?.context("transcript disappeared")?;
             let mut source = File::open(&transcript.path)?;
             #[cfg(test)]
-            if let Some(errno) = fail_write {
+            if let Some(BackupFault::TranscriptWrite(errno)) = fault {
                 return Err(io::Error::from_raw_os_error(errno))
                     .context("write snapshot transcript");
             }
@@ -221,9 +234,16 @@ pub(super) use recovery::{publish, restore};
 mod storage_failure_tests;
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum BackupFault {
+    TranscriptWrite(i32),
+    SqlitePageLimit(u32),
+}
+
+#[cfg(test)]
 std::thread_local! {
     // Only publication consumes this one-shot fault; rehearsal copies do not.
-    pub(crate) static BACKUP_WRITE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BACKUP_FAULT: std::cell::Cell<Option<BackupFault>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

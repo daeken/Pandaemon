@@ -1,4 +1,4 @@
-use super::{publish, restore};
+use super::{BACKUP_FAULT, BackupFault, publish, restore};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     fs::{self, File},
@@ -63,7 +63,7 @@ fn enospc_during_backup_write_does_not_publish_or_modify_live_data() {
     // A genuine io::Error carrying ENOSPC, injected at the first transcript
     // write after real SQLite backup pages have been copied and synced. No
     // blocks are reserved or exhausted on the host.
-    super::BACKUP_WRITE_ERROR.set(Some(libc::ENOSPC));
+    BACKUP_FAULT.set(Some(BackupFault::TranscriptWrite(libc::ENOSPC)));
     let err = publish(&data, &backups, "attempt").unwrap_err();
     assert!(err.to_string().contains("write snapshot transcript"));
     assert_eq!(
@@ -89,6 +89,33 @@ fn enospc_during_backup_write_does_not_publish_or_modify_live_data() {
     );
     publish(&data, &backups, "retry").unwrap();
     assert_original(&backups.join("retry"));
+    drop(live_db);
+}
+
+#[test]
+fn sqlite_full_during_backup_discards_staging_and_leaves_source_readable() {
+    let home = tempfile::tempdir().unwrap();
+    let live_db = fixture(home.path());
+    let data = home.path().join("data");
+    let backups = home.path().join("backups");
+    let pages: u32 = live_db
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    assert!(pages > 1, "fixture must exceed the destination page limit");
+
+    BACKUP_FAULT.set(Some(BackupFault::SqlitePageLimit(1)));
+    let err = publish(&data, &backups, "sqlite-full").unwrap_err();
+    let sqlite = err.downcast_ref::<rusqlite::Error>().unwrap();
+    assert_eq!(
+        sqlite.sqlite_error().unwrap().extended_code,
+        rusqlite::ffi::SQLITE_FULL
+    );
+    assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+    assert_original(&data);
+
+    // Retry with the same ID and no fault while the committed WAL is still open.
+    publish(&data, &backups, "sqlite-full").unwrap();
+    assert_original(&backups.join("sqlite-full"));
     drop(live_db);
 }
 

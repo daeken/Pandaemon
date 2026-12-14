@@ -56,7 +56,7 @@ pub(crate) fn publish(data: &Path, backups: &Path, id: &str) -> Result<()> {
         data,
         tmp.path(),
         #[cfg(test)]
-        super::BACKUP_WRITE_ERROR.take(),
+        super::BACKUP_FAULT.take(),
     )?;
     if covered(data)? {
         File::create_new(tmp.path().join(COMPLETE))?.sync_all()?;

@@ -28,6 +28,24 @@ done
 
 #[test]
 fn injected_enospc_during_preparation_resumes_confirmed_without_launching_candidate() {
+    assert_preparation_failure(
+        snapshot::BackupFault::TranscriptWrite(libc::ENOSPC),
+        &format!(
+            "write snapshot transcript: {}",
+            std::io::Error::from_raw_os_error(libc::ENOSPC)
+        ),
+    );
+}
+
+#[test]
+fn sqlite_full_during_preparation_resumes_confirmed_without_launching_candidate() {
+    assert_preparation_failure(
+        snapshot::BackupFault::SqlitePageLimit(1),
+        "database or disk is full",
+    );
+}
+
+fn assert_preparation_failure(fault: snapshot::BackupFault, cause: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let data = home.join("data");
@@ -73,18 +91,14 @@ fn injected_enospc_during_preparation_resumes_confirmed_without_launching_candid
     )
     .unwrap();
     let before = releases::read(&home).unwrap();
-    snapshot::BACKUP_WRITE_ERROR.set(Some(libc::ENOSPC));
+    snapshot::BACKUP_FAULT.set(Some(fault));
     supervisor.deploy(&before, &receipt).unwrap();
     let after = releases::read(&home).unwrap();
     let receipt = &after.deployments["full"];
     assert_eq!(receipt.outcome, Outcome::Failed);
     let reason = receipt.reason.as_deref().unwrap();
     assert!(
-        reason.contains("preparation failed: write snapshot transcript"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains(&std::io::Error::from_raw_os_error(libc::ENOSPC).to_string()),
+        reason.starts_with(&format!("preparation failed: {cause}")),
         "{reason}"
     );
     assert_eq!(after.phase, Phase::Running);
