@@ -23,6 +23,8 @@ struct CardDetail: View {
                                 .disabled(store.busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || contentEqual(title.trimmingCharacters(in: .whitespacesAndNewlines), card.title))
                         }
                         if card.parentID != nil { contentEditor(card) }
+                        ReviewedRequestAction(card: card, hasUnsavedEdits: !contentEqual(title, card.title) || store.contentDrafts[card.id]?.dirty == true)
+                            .id(card.id)
                         if !card.jobDescription.isEmpty {
                             Text("Job description").font(.subheadline.bold())
                             Text(verbatim: card.jobDescription).foregroundColor(.secondary).textSelection(.enabled)

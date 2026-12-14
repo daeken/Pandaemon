@@ -26,6 +26,14 @@ Reviewed features keep their saved column. On the tile, board header and in deta
 
 The empty state offers **Bootstrap Pandaemon** when the local CLI supports `bootstrap`; the board continues to poll while the initial release starts. History, answers and deployment status show summaries, with full JSON available in a disclosure. If an older CLI does not support a command, the app displays its error. The client is a local, single-user development build. It does not install a login job.
 
+## Prepare reviewed development from a request
+
+From an ordinary card’s details, open **Reviewed development guide…**. The guide uses the saved revision, not unsaved drafts, and prepares literal commands for macOS Terminal (zsh or Bash). It never runs them. This path supports only the authoritative public `daeken/Pandaemon` checkout on `main`; do not use it for a fork or another project. Follow the in-app prerequisite checks for the matching CLI/server, credentials, checkout and pinned base.
+
+Enter your own name or handle in **Feature actor**, then run the **feature** command first. The actor is a required attribution label, not a sign-in; use the same actor if retrieving the same feature. The command creates a separate guarded feature and a planning card that other running workers may claim, so stop competing workers before creation. The title and any description become the feature’s `--title` (the original goal); checks keep their order as repeated `--acceptance-check` flags. The ordinary card is unchanged. Take the numeric `feature` value from the reply and use it in the separately copied **develop** command. That step uses OpenAI subscription usage and can publish a public candidate and dispatch GitHub Actions even without `--promote`. Opting in to promotion can advance Git `main` after a verified pass; neither command deploys the app. Closing the guide does not undo steps run in Terminal.
+
+The guide tests use synthetic text and local shell argument capture. To additionally check the generated commands against the real CLI parser, set `PANDAEMON_GUIDE_TEST_CLI` to the absolute path of a trusted locally built `panda`, then run `swift test --package-path mac --filter ReviewedRequestTests`. This test uses an offline temporary home and a nonexistent checkout, and does not start a server.
+
 ## Ask about closed work
 
 On a completed implementation card, open **Ask** and submit a question, or run `panda ask CARD --message 'Why did that descendant count?'`. This uses the selected local Pandaemon home and needs an active server with citation support. No provider login, network access, or new worker attempt is needed. The CLI returns JSON with `question` and `answer` transcript events; `answer.payload.answer` is readable text and `answer.payload.trace` (version 1) contains the exact product IDs, revisions, input links, and published results used in the answer.
