@@ -16,6 +16,21 @@ jq '.review_template' outline.json > review.json
 
 `outline.json` shows candidate numbers, parent references, anchor diagnostics, and raw source spans, including the Markdown's original line endings. Review the outline against the intended spec before editing `review.json`. `--repository` and `--source` are stable, caller-supplied identities, not URLs or file paths. Preserve these across revisions of the same sources.
 
+### Optional: look for candidate citations
+
+For either an initial import or an update, repeat `--scan-path` on `outline` to opt in to scanning only those exact, independently approved non-secret tracked paths at the same pinned commit:
+
+```sh
+panda spec-intake outline "${pins[@]}" \
+  --scan-path src/store.rs --scan-path tests/store.rs > outline.json
+```
+
+`citation_suggestions` is a separate top-level object keyed by candidate number, not a part of `review_template`. Each suggestion includes a commit, path, inclusive line range, and a heuristic reason, but no source excerpt. Only candidates with matches appear; an opted-in scan with no matches emits `{}`. Without `--scan-path` the field is absent and no discovery runs. Anchored and unresolved candidates can both receive suggestions, but a suggestion does not resolve an identity or establish continuity with a previous revision. Candidate numbers remain provisional handles for this byte revision.
+
+Discovery uses candidate titles and bounded text matching, not semantic analysis. The spec itself cannot be a scan path. Discovery allows up to 32 scan paths, 256 candidate titles (4,096 bytes each), and 1 MiB of scanned text total, and returns at most six suggestions per candidate. If a scan path cannot be read as supported text at the pin, or a discovery limit is exceeded, the opted-in command fails without emitting a partial preview. Omit the scan flags to produce the ordinary outline.
+
+A scan flag does not authorize a citation for preparation, and an `--allow-citation` flag does not authorize scanning. To independently review and cite a suggested location, include its exact path with `--allow-citation` when generating the review template and when preparing the payload. `--scan-path` is not accepted by `prepare`. Inspect suggested locations yourself: a match is only a heuristic lead, a missing match does not establish a gap, and the tool creates no observations, changes no coverage, runs no tests, and never infers Done. Only separately recorded human observations can enter the preparation payload; omitted observations remain `Unknown`.
+
 ## 2. Record the human review
 
 Leave `version` and `pins` unchanged. Fill every `mappings[].requirement` missing an ID. For the example, candidate `1` may map to `preserve-entries`:

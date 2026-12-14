@@ -4,6 +4,7 @@ use clap::Parser;
 use panda_board::spec_cards::SpecOperationKind;
 use panda_board::spec_proposal::{
     Bindings, Coverage, EvidenceLink, Observations, RequirementId, SpecSnapshot, propose_initial,
+    propose_update,
 };
 use pandaemon::spec_intake::SpecIntakeArgs;
 use serde::Deserialize;
@@ -128,6 +129,8 @@ fn packed_local_intake_yields_preparation_inputs_only_after_exact_review() {
     let mut output = Vec::new();
     invoke(&[&["outline"][..], &common].concat(), &mut output).unwrap();
     let outline: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(outline.as_object().unwrap().len(), 2);
+    assert!(outline.get("citation_suggestions").is_none());
     assert_eq!(outline["outline"][0]["identity"]["anchor"], "storage");
     assert_eq!(
         outline["outline"][1]["title"],
@@ -249,4 +252,202 @@ fn packed_local_intake_yields_preparation_inputs_only_after_exact_review() {
         .unwrap();
     assert_eq!(secondary.assessment.coverage, Coverage::Unknown);
     assert!(secondary.assessment.evidence.is_empty());
+}
+
+#[test]
+fn packed_discovery_is_preview_only_at_the_pin_for_both_prepare_kinds() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(
+        &repo,
+        &["init", "-q", "--template=", "--object-format=sha1"],
+    );
+    fs::write(
+        repo.join("SPEC.md"),
+        "# Retain widgets {#retain-widgets}\n- [x] Persist widget inventory\n- Calibrate lunar telescope {#calibrate-lunar-telescope}\n",
+    )
+    .unwrap();
+    for dir in ["src", "tests"] {
+        fs::create_dir(repo.join(dir)).unwrap();
+    }
+    let code = "src/widgets.rs";
+    let test = "tests/widgets.rs";
+    let citation_only = "src/citation_only.rs";
+    let unapproved = "src/unapproved.rs";
+    let code_text = "// Pinned fixture\npub fn persist_widget_inventory() {}\n";
+    fs::write(repo.join(code), code_text).unwrap();
+    fs::write(
+        repo.join(test),
+        "#[test]\nfn persist_widget_inventory() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.join(citation_only), code_text).unwrap();
+    fs::write(repo.join(unapproved), code_text).unwrap();
+    fs::write(repo.join("src/no_match.rs"), "fn unrelated() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "pinned suggestions"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join(code), "// Later revision\n").unwrap();
+    fs::write(repo.join(test), "// Later revision\n").unwrap();
+    git(&repo, &["commit", "-qam", "replace pinned matches"]);
+    git(&repo, &["gc", "--prune=now"]);
+    assert!(
+        !repo
+            .join(".git/objects")
+            .join(&commit[..2])
+            .join(&commit[2..])
+            .exists()
+    );
+    fs::write(repo.join(code), "// Dirty checkout\n").unwrap();
+    fs::write(repo.join(test), "// Dirty checkout\n").unwrap();
+
+    let pins = [
+        "--repo",
+        repo.to_str().unwrap(),
+        "--repository",
+        "fixture",
+        "--commit",
+        &commit,
+        "--spec-path",
+        "SPEC.md",
+        "--source",
+        "scope",
+        "--allow-citation",
+        citation_only,
+    ];
+    let outline = |extra: &[&str]| -> Value {
+        let mut output = Vec::new();
+        invoke(&[&["outline"][..], &pins, extra].concat(), &mut output).unwrap();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let baseline = outline(&[]);
+    let scan = ["--scan-path", code, "--scan-path", test];
+    assert_eq!(
+        outline(&["--scan-path", "src/no_match.rs"])["citation_suggestions"],
+        json!({})
+    );
+    let mut failed_scan = Vec::new();
+    assert!(
+        invoke(
+            &[
+                &["outline"][..],
+                &pins,
+                &["--scan-path", code, "--scan-path", "src/missing.rs"]
+            ]
+            .concat(),
+            &mut failed_scan,
+        )
+        .is_err()
+    );
+    assert!(failed_scan.is_empty());
+    let mut preview = outline(&scan);
+    assert_eq!(
+        preview,
+        outline(&["--scan-path", test, "--scan-path", code])
+    );
+    let suggestions = preview
+        .as_object_mut()
+        .unwrap()
+        .remove("citation_suggestions")
+        .unwrap();
+    assert_eq!(preview, baseline);
+    assert_eq!(
+        preview["review_template"]["mappings"],
+        json!([{"candidate": 1, "requirement": null}])
+    );
+    assert_eq!(preview["review_template"]["observations"], json!([]));
+
+    let matches = suggestions["1"].as_array().unwrap();
+    for path in [code, test] {
+        let hit = matches.iter().find(|item| item["path"] == path).unwrap();
+        assert!(
+            hit["start_line"]
+                .as_u64()
+                .is_some_and(|line| (1..=2).contains(&line))
+        );
+        assert_eq!(hit["end_line"], 2);
+        assert_eq!(hit["commit"], commit);
+        assert!(!hit["reason"].as_str().unwrap().is_empty());
+    }
+    assert!(suggestions.get("2").is_none());
+    let suggestions_json = suggestions.to_string();
+    assert!(!suggestions_json.contains(citation_only));
+    assert!(!suggestions_json.contains(unapproved));
+
+    let mut review = preview["review_template"].clone();
+    review["reviewed"] = true.into();
+    review["mappings"][0]["requirement"] = "widget-inventory".into();
+    let path = root.join("review.json");
+    let prepare = |kind: &str, review: &Value, extra: &[&str]| -> anyhow::Result<Vec<u8>> {
+        fs::write(&path, serde_json::to_vec(review)?)?;
+        let mut output = Vec::new();
+        let result = invoke(
+            &[
+                &[
+                    "prepare",
+                    "--project-id",
+                    "7",
+                    "--kind",
+                    kind,
+                    "--review",
+                    path.to_str().unwrap(),
+                ][..],
+                &pins,
+                extra,
+            ]
+            .concat(),
+            &mut output,
+        );
+        if result.is_err() {
+            assert!(output.is_empty());
+        }
+        result.map(|()| output)
+    };
+    for (kind, expected) in [
+        ("initial-board", SpecOperationKind::InitialBoard),
+        ("update-from-spec", SpecOperationKind::UpdateFromSpec),
+    ] {
+        let bytes = prepare(kind, &review, &[]).unwrap();
+        let input: PrepareInput = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(input.kind, expected);
+        assert!(input.observations.requirements.is_empty());
+        let bindings = Bindings::new();
+        let proposal = match expected {
+            SpecOperationKind::InitialBoard => {
+                propose_initial(&input.spec, &input.observations, &bindings)
+            }
+            SpecOperationKind::UpdateFromSpec => {
+                propose_update(&input.spec, &input.spec, &input.observations, &bindings)
+            }
+        }
+        .unwrap();
+        for id in ["widget-inventory", "calibrate-lunar-telescope"] {
+            let row = proposal.rows.iter().find(|row| row.id.0 == id).unwrap();
+            assert_eq!(row.assessment.coverage, Coverage::Unknown);
+            assert!(row.assessment.evidence.is_empty());
+        }
+        assert!(
+            prepare(kind, &review, &scan)
+                .unwrap_err()
+                .to_string()
+                .contains("--scan-path")
+        );
+        let mut injected = review.clone();
+        injected["citation_suggestions"] = suggestions.clone();
+        assert!(
+            format!("{:#}", prepare(kind, &injected, &[]).unwrap_err()).contains("unknown field")
+        );
+        let mut unauthorized = review.clone();
+        unauthorized["observations"] = json!([{"requirement":"widget-inventory", "coverage":"Partial", "citations":[{
+            "path":code, "start_line":2, "end_line":2, "observation":"A human tried to cite a scan-only path."
+        }]}]);
+        assert!(
+            prepare(kind, &unauthorized, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("outside the explicit allowlist")
+        );
+    }
 }
