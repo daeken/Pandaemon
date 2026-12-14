@@ -131,6 +131,29 @@ fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .editor-message:not(:empty), .revision-review { color: var(--warning); background: var(--warning-bg); border-radius: 8px; margin-block: .65rem; padding: .65rem; }
 .revision-review > * + * { margin-top: .35rem; }
 .editor-actions { justify-content: flex-end; border-top: 1px solid var(--border); margin-top: 1rem; padding-top: .85rem; }
+#spec-review { width: min(67rem, calc(100% - 1.25rem)); }
+#spec-review .editor-form > * + *, .review-row > * + *, .review-footer > * + *, .spec-summary > * + * { margin-top: .65rem; }
+#spec-review textarea { font: .86rem/1.5 ui-monospace, monospace; }
+.spec-summary { border: 1px solid var(--border); border-radius: 8px; background: var(--canvas); padding: .65rem .8rem; }
+.review-facts { display: grid; grid-template-columns: fit-content(38%) minmax(0, 1fr); gap: .25rem .85rem; margin: 0; font-size: .88rem; }
+.review-facts dt { color: var(--subtle); font-weight: 680; }
+.review-facts dd { margin: 0; }
+.review-facts dt, .review-facts dd, .review-row h4, .review-row h5 { overflow-wrap: anywhere; }
+.review-tree, .review-removed, .review-diffs { list-style: none; padding: 0; margin: 0; display: grid; gap: .65rem; min-width: 0; }
+.review-tree .review-tree { margin-top: .65rem; border-inline-start: 2px solid #aabbb0; padding-inline-start: .65rem; }
+.review-tree .review-tree .review-tree .review-tree .review-tree { padding-inline-start: 0; border: 0; }
+.review-row { border: 1px solid var(--border); border-radius: var(--radius); padding: .65rem .8rem; }
+.review-row h4, .review-row h5 { margin: 0; font-size: 1rem; }
+.review-row h5 { font-size: .9rem; }
+.review-diffs > li { padding: .45rem .65rem; background: var(--canvas); border: 1px solid var(--border); border-radius: 8px; }
+.review-diffs > .review-conflict { color: var(--warning); background: var(--warning-bg); border-color: #e3cb97; }
+.review-action { font-weight: 700; color: var(--brand); }
+.review-evidence, .review-checks { margin: 0; padding-inline-start: 1.35rem; }
+.review-evidence li + li { margin-top: .35rem; }
+.review-evidence { font-size: .88rem; }
+.review-footer { border-top: 1px solid var(--border); padding-top: .85rem; }
+.review-receipt { border: 1px solid var(--border); padding: .65rem .8rem; border-radius: 8px; background: var(--canvas); }
+.review-receipt h3 { margin-bottom: .5rem; }
 @media (max-width: 650px) {
   .shell { display: block; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding: .65rem 1rem; }

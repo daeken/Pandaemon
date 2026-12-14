@@ -37,7 +37,7 @@ const fields = card => ({
   description: card.ordinary_content?.description ?? '',
   acceptance_checks: array(card.ordinary_content?.acceptance_checks),
 });
-const editable = card => validId(card.revision) && typeof card.ordinary_content?.description === 'string' &&
+const editable = card => !card.spec_operation && validId(card.revision) && typeof card.ordinary_content?.description === 'string' &&
   Array.isArray(card.ordinary_content?.acceptance_checks) && card.ordinary_content.acceptance_checks.every(v => typeof v === 'string');
 
 function el(tag, className, ...children) {
@@ -102,7 +102,7 @@ let detached = [];
 let readOnly = false;
 let boardRequest = 0;
 let lastRoute;
-let projects, view, status, refresh, editor;
+let projects, view, status, refresh, editor, specReviewDialog;
 
 function indexBoard(board) {
   if (!Array.isArray(board.cards) || board.cards.some(card => !validId(card?.id) || typeof card.title !== 'string')) {
@@ -204,6 +204,7 @@ function tile(card, project, selectedId) {
   if (card.waiting?.reason) labels.append(el('span', 'pill', 'Waiting'));
   if (card.blocked_descendants > 0) labels.append(el('span', 'pill', `${card.blocked_descendants} blocked below`));
   if (card.verification_outcome) labels.append(el('span', 'pill', `Verification ${card.verification_outcome}`));
+  if (card.spec_operation) labels.append(el('span', 'pill', specOperationStatus(card.spec_operation)));
   if (labels.childElementCount) tile.append(labels);
   if (isContainer(card)) {
     const progress = Number.isInteger(card.completed_children) && Number.isInteger(card.total_children) && card.total_children > 0
@@ -246,7 +247,8 @@ function render(focus = false) {
   const toolbar = el('div', 'board-tools');
   if (project) {
     toolbar.append(routeLink('Project details', id, id, 'button quiet'));
-    if (!readOnly) toolbar.append(button('New request', () => openEditor(project, true), 'primary'));
+    if (!readOnly && !project.spec_operation) toolbar.append(button('New request', () => openEditor(project, true), 'primary'));
+    if (project.parent_id == null && !project.spec_operation) toolbar.append(button('New spec review', () => openSpecCreate(project)));
   }
   const count = `${scope.length} ${scope.length === 1 ? 'card' : 'cards'}`;
   const header = el('header', 'board-header', project ? breadcrumbs(project) : el('p', 'eyebrow', 'Workspace board'),
@@ -308,7 +310,8 @@ function inspector({ project, selectedId, selected: card }) {
       el('ol', 'acceptance', ...detail.acceptance_checks.map(check => el('li', 'prose', check || '(Blank check)'))));
     if (!detail.description && !detail.acceptance_checks.length) panel.append(el('p', 'subtle', 'No request description or acceptance checks.'));
     if (typeof card.description === 'string' && card.description) panel.append(el('h3', '', 'Runtime description'), el('p', 'prose', card.description));
-    if (!readOnly && !editable(card)) panel.append(el('p', 'subtle', 'This snapshot does not include editable request fields and a revision.'));
+    if (card.spec_operation) panel.append(specOperationPanel(card.id, card.spec_operation));
+    else if (!readOnly && !editable(card)) panel.append(el('p', 'subtle', 'This snapshot does not include editable request fields and a revision.'));
   }
   const historyBody = el('div', 'history-body');
   const load = button('Load history', () => loadHistory(selectedId, historyBody, load));
@@ -358,6 +361,9 @@ async function loadHistory(id, target, control) {
   try {
     const data = await api(`/api/history/${id}`);
     const result = document.createDocumentFragment();
+    if (data.card?.spec_operation && !cards.get(id)?.spec_operation) {
+      result.append(specOperationPanel(id, data.card.spec_operation));
+    }
     const omitted = Object.values(data.truncated ?? {}).reduce((total, count) => total + (Number.isSafeInteger(count) && count > 0 ? count : 0), 0);
     if (omitted) result.append(el('p', 'notice', `${omitted} older ${omitted === 1 ? 'record was' : 'records were'} omitted by the server.`));
     let empty = true;
@@ -394,6 +400,7 @@ function changedFields(draft) {
   return Object.fromEntries(Object.entries(draft.values).filter(([key, value]) => !equalField(value, draft.base[key])));
 }
 function openEditor(card, create) {
+  if (card.spec_operation || cards.get(card.id)?.spec_operation) return;
   const key = `${create ? 'new' : 'edit'}-${card.id}`;
   let draft = drafts.get(key);
   if (!draft) {
@@ -551,8 +558,7 @@ function renderEditor(draft) {
         (!draft.create && (receipt.id !== draft.id || receipt.revision <= draft.revision))) {
         throw new Error('The server returned an invalid save receipt.');
       }
-      actor = draft.actor;
-      try { sessionStorage.setItem(actorKey, actor); } catch { /* In-memory fallback. */ }
+      rememberActor(draft.actor);
       drafts.delete(draft.key);
       editor.close();
       if (draft.create) {
@@ -591,12 +597,382 @@ function renderEditor(draft) {
   editor.replaceChildren(heading, form);
 }
 
+const specEndpoint = '/api/spec-operations';
+const specEvidence = 'supplied_unverified';
+const specLimit = 128000;
+let specDialogEpoch = 0;
+const specKinds = { InitialBoard: 'Initial board', UpdateFromSpec: 'Update from spec' };
+const evidenceWarning = 'Supplied repository evidence is UNVERIFIED. This workflow compares structured inputs; it does not inspect the repository, verify citations, or run tests.';
+const specKind = kind => Object.hasOwn(specKinds, kind) ? specKinds[kind] : 'Spec operation';
+const specOperationStatus = meta => `${specKind(meta.kind)} · ${meta.approved ? 'Approved' : 'Review pending'}`;
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function specError(error) {
+  const message = errorText(error);
+  return message.length > 500 ? `${message.slice(0, 500)}…` : message;
+}
+function specOperationPanel(id, meta) {
+  return el('section', 'spec-summary', el('h3', '', specOperationStatus(meta)),
+    el('p', 'subtle', 'Protected review card · Supplied repository evidence is UNVERIFIED.'),
+    button('Open spec review', () => openSpecReview(id), 'primary'));
+}
+function specHeader(title, subtitle) {
+  const heading = el('h2', '', title);
+  heading.id = 'spec-review-title';
+  heading.tabIndex = -1;
+  specReviewDialog.replaceChildren(el('header', 'editor-heading', el('p', 'eyebrow', 'Spec operations'), heading,
+    subtitle && el('p', 'subtle', subtitle)));
+  if (!specReviewDialog.open) {
+    specDialogEpoch++;
+    specReviewDialog.showModal();
+  }
+  heading.focus();
+  specReviewDialog.scrollTop = 0;
+}
+function specClose() {
+  return button('Close', () => specReviewDialog.close());
+}
+function specActor(label, hint, name = actor) {
+  const input = el('input');
+  input.value = name;
+  input.autocomplete = 'off';
+  input.required = true;
+  return [input, editControl(label, input, hint)];
+}
+function rememberActor(name) {
+  actor = name;
+  try { sessionStorage.setItem(actorKey, actor); } catch { /* In-memory fallback. */ }
+}
+function specSession() {
+  const credential = token;
+  const epoch = specDialogEpoch;
+  const project = readRoute().project;
+  return () => credential === token && epoch === specDialogEpoch && specReviewDialog.open && project === readRoute().project;
+}
+function openSpecCreate(project) {
+  specHeader('New spec review', `Project: ${project.title} · #${project.id}`);
+  const active = specSession();
+  const form = el('form', 'editor-form');
+  const data = el('fieldset', 'editor-fields');
+  const kind = el('select', '', ...Object.entries(specKinds).map(([key, label]) => {
+    const option = el('option', '', label);
+    option.value = key;
+    return option;
+  }));
+  const [actorInput, actorField] = specActor('Preparing actor', 'Name recorded on the review card.');
+  const file = el('input');
+  file.type = 'file';
+  file.accept = '.json,application/json';
+  const json = el('textarea');
+  json.rows = 12;
+  json.required = true;
+  json.spellcheck = false;
+  const exampleRef = { source: 'example-spec', digest: 'example-revision' };
+  const example = { spec: { reference: exampleRef, requirements: [
+    ['scope-id', { kind: 'Scope', parent: null, title: 'Example scope', content: { description: '', acceptance_checks: [] } }],
+    ['leaf-id', { kind: 'Leaf', parent: 'scope-id', title: 'Example requirement', content: { description: 'Describe the request.', acceptance_checks: ['One observable outcome'] } }],
+  ] }, observations: { spec: exampleRef, repo: { repository: 'example-repository', commit: '0123456789abcdef0123456789abcdef01234567' }, requirements: {} } };
+  const message = live('p', 'editor-message', '');
+  const close = specClose();
+  const submit = el('button', 'button primary', 'Prepare review');
+  submit.type = 'submit';
+  let importing = false;
+  let attempted = false;
+  file.addEventListener('change', async () => {
+    const picked = file.files[0];
+    if (!picked) return;
+    importing = json.disabled = file.disabled = submit.disabled = true;
+    try {
+      if (picked.size > specLimit) throw new Error('Choose a JSON file no larger than 128,000 bytes.');
+      const text = await picked.text();
+      parseSpecInput(text);
+      if (!active() || !form.isConnected) return;
+      json.value = text;
+      message.textContent = 'File loaded into the text box. Nothing was sent. Inspect it before preparing the review.';
+    } catch (error) {
+      message.textContent = `File not loaded: ${specError(error)}`;
+    } finally {
+      file.value = '';
+      importing = json.disabled = file.disabled = false;
+      submit.disabled = attempted;
+    }
+  });
+  data.append(editControl('Review type', kind, 'Initial board requires no accepted baseline for this spec source. Update from spec compares with its last approved baseline.'),
+    actorField, editControl('Import a local JSON file (optional)', file, 'Only the file you pick is read. Successful import replaces the text below; it does not submit the form.'),
+    editControl('Structured spec and observations (JSON)', json, 'Paste an object with spec and observations. Missing assessments remain Unknown.'),
+    disclosure('Example input structure', el('pre', '', JSON.stringify(example, null, 2))));
+  form.append(el('p', 'notice', evidenceWarning), data, message, el('div', 'editor-actions', close, submit));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!active() || !form.isConnected || importing || attempted) return;
+    if (!actorInput.value.trim()) { message.textContent = 'Enter the preparing actor.'; actorInput.focus(); return; }
+    let payload;
+    try {
+      const { spec, observations } = parseSpecInput(json.value);
+      payload = { actor: actorInput.value, project_id: project.id, kind: kind.value, spec, observations };
+      if (new TextEncoder().encode(JSON.stringify(payload)).length > specLimit) {
+        throw new Error('The encoded request exceeds 128,000 bytes. Reduce the size of the supplied input.');
+      }
+    } catch (error) { message.textContent = specError(error); json.focus(); return; }
+    attempted = data.disabled = submit.disabled = close.disabled = true;
+    specReviewDialog.dataset.busy = 'true';
+    message.textContent = 'Preparing a review, not applying board changes…';
+    try {
+      const response = await api(specEndpoint, 'POST', payload);
+      if (!active()) return;
+      const prepared = response.operation;
+      if (prepared?.project_id !== project.id || prepared.kind !== payload.kind) throw new Error('The server did not return the requested review.');
+      renderSpecReview(response, prepared.card?.id, payload.actor);
+      rememberActor(payload.actor);
+      refreshBoard(`Prepared spec review #${prepared.card.id}. No requirement cards were changed.`);
+    } catch (error) {
+      if (!active()) return;
+      // An interrupted or malformed response may hide a successful prepare.
+      if (!error.status || error.status >= 500) {
+        message.textContent = `Preparation could not be confirmed. Check the project board for a new review card before resubmitting. ${specError(error)}`;
+      } else {
+        attempted = submit.disabled = false;
+        message.textContent = `Could not prepare the review. ${specError(error)}`;
+      }
+    } finally {
+      if (active()) {
+        delete specReviewDialog.dataset.busy;
+        data.disabled = close.disabled = false;
+      }
+    }
+  });
+  specReviewDialog.append(form);
+}
+function parseSpecInput(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { throw new Error('Enter valid JSON.'); }
+  if (!record(value?.spec) || !record(value?.observations)) throw new Error('Provide a JSON object containing both spec and observations objects.');
+  return value;
+}
+function renderSpecLoadError(text, retry) {
+  specReviewDialog.append(el('div', 'editor-form', live('p', 'notice', text),
+    el('div', 'editor-actions', retry, specClose())));
+}
+async function openSpecReview(id) {
+  if (!validId(id)) return;
+  specHeader(`Spec review #${id}`, 'Loading the stored proposal…');
+  specReviewDialog.append(el('div', 'editor-form', live('p', 'subtle', 'Loading…'), el('div', 'editor-actions', specClose())));
+  const loading = specReviewDialog.lastChild;
+  const active = specSession();
+  try {
+    const response = await api(`${specEndpoint}/${id}`);
+    if (active() && loading.isConnected) renderSpecReview(response, id);
+  } catch (error) {
+    if (!active() || !loading.isConnected) return;
+    specHeader(`Spec review #${id}`);
+    renderSpecLoadError(`Could not load the proposal. ${specError(error)}`, button('Retry load', () => openSpecReview(id)));
+  }
+}
+function reviewFacts(facts) {
+  const list = el('dl', 'review-facts');
+  for (const [label, value] of facts) list.append(el('dt', '', label), el('dd', 'prose', value));
+  return list;
+}
+const specText = value => typeof value === 'string' ? value || '(empty)' : JSON.stringify(value) ?? '(not supplied)';
+const specParentText = value => value == null ? 'Project root' : `Requirement ${specText(value)}`;
+function boardParentText(value) {
+  if (value === 'Root') return 'Project root';
+  if (value?.Requirement !== undefined) return `Requirement ${value.Requirement}`;
+  if (value?.UnmanagedCard !== undefined) return `Unmanaged card #${value.UnmanagedCard}`;
+  return specText(value);
+}
+function renderChecksValue(checks) {
+  return checks.length ? el('ol', 'review-checks', ...checks.map(check => el('li', 'prose', specText(check)))) : '(no checks)';
+}
+function evidenceText(link) {
+  if (link?.File) {
+    const { path, lines } = link.File;
+    return `File: ${path}${lines ? ` · lines ${lines[0]}–${lines[1]}` : ''}`;
+  }
+  if (link?.Test) return `Test: ${link.Test.locator} · reported outcome: ${link.Test.outcome}`;
+  if (link?.Work) return `Related work: card #${link.Work.card_id} · revision ${link.Work.revision}`;
+  return specText(link);
+}
+function specFields(fields) {
+  return reviewFacts([['Kind', specText(fields.kind)], ['Parent', specParentText(fields.parent)], ['Title', specText(fields.title)],
+    ['Description', specText(fields.content?.description)], ['Acceptance checks', renderChecksValue(array(fields.content?.acceptance_checks))]]);
+}
+const diffFields = [ ['kind', 'Kind'], ['parent', 'Parent'], ['title', 'Title'], ['description', 'Description'], ['acceptance_checks', 'Acceptance checks'] ];
+const reviewReasons = { RelatedWork: 'Related existing work', NoAcceptedRequirement: 'No accepted requirement', MissingBoundCard: 'Bound card is missing', MissingBinding: 'No accepted binding' };
+function proposalRow(row) {
+  const fields = row.desired ?? row.accepted;
+  const action = row.action;
+  let summary, blocked = false;
+  const changes = reviewList('review-diffs');
+  if (action === 'Create') summary = 'Create card';
+  else if (action === 'Keep') summary = 'Keep card as is';
+  else if (action === 'RetainRemoved') summary = 'Removed from spec — retain existing card and binding';
+  else if (action?.Review) {
+    summary = `Needs resolution: ${Object.hasOwn(reviewReasons, action.Review) ? reviewReasons[action.Review] : specText(action.Review)}`;
+    blocked = true;
+  } else if (record(action?.Reconcile)) {
+    summary = 'Reconcile card';
+    for (const [key, name] of diffFields) {
+      const diff = action.Reconcile[key];
+      if (diff === 'Keep') continue;
+      const values = diff?.Conflict ?? diff?.Set;
+      if (!record(values)) throw new Error('Unsupported field diff.');
+      const conflict = !!diff.Conflict;
+      blocked ||= conflict;
+      const format = key === 'parent' ? boardParentText : key === 'acceptance_checks' ? value => renderChecksValue(array(value)) : specText;
+      changes.append(el('li', conflict ? 'review-conflict' : '', el('h5', '', `${name}${conflict ? ' conflict' : key === 'parent' ? ' move' : ' change'}`), reviewFacts([
+        ...(conflict ? [['Accepted baseline', format(values.accepted)]] : []), ['Current board', format(values.current)], ['Proposed', format(values.proposed)],
+      ])));
+    }
+    if (blocked) summary = 'Reconcile card — unresolved conflict';
+  } else throw new Error('Unsupported proposal action.');
+  const change = row.change?.Changed;
+  const changeText = change ? `${[change.moved && 'moved', change.edited && 'edited'].filter(Boolean).join(' and ') || 'changed'}` : specText(row.change);
+  const assessment = row.assessment;
+  const evidence = array(assessment?.evidence);
+  const coverage = assessment?.coverage ?? 'Unknown';
+  const section = el('article', 'review-row', el('h4', '', fields?.title || row.id),
+    el('p', 'subtle', `${row.id} · ${fields?.kind ?? 'Requirement'} · Spec change: ${changeText}`),
+    el('p', blocked ? 'notice' : 'review-action', summary),
+    reviewFacts([[row.desired ? 'Proposed parent' : 'Last accepted parent', specParentText(fields?.parent)],
+      ['Board binding', row.binding ? `#${row.binding.card_id}${row.binding.current ? ` · revision ${row.binding.current.revision}` : ' · current card unavailable'}` : 'None'],
+      ['Reported coverage', coverage === 'Unknown' ? 'Unknown — not a gap' : specText(coverage)]]));
+  if (changes.childElementCount) section.append(changes);
+  if (row.desired) {
+    const desired = disclosure('Proposed spec fields', specFields(row.desired));
+    if (action === 'Create') desired.open = true;
+    section.append(desired);
+  }
+  if (row.accepted) section.append(disclosure('Last accepted spec fields', specFields(row.accepted)));
+  if (evidence.length) {
+    const links = el('ul', 'review-evidence', ...evidence.map(entry => el('li', '', el('strong', '', evidenceText(entry.link)),
+      entry.note && el('p', 'prose', specText(entry.note)))));
+    const details = disclosure(`Supplied evidence (${evidence.length}) · UNVERIFIED`, links);
+    details.open = true;
+    section.append(details);
+  } else section.append(el('p', 'subtle', 'No evidence supplied.'));
+  return { section, blocked };
+}
+function reviewList(style) {
+  const list = el('ul', style);
+  // Safari can drop list semantics when the visual markers are removed.
+  list.setAttribute('role', 'list');
+  return list;
+}
+function proposalTree(proposal) {
+  if (!Array.isArray(proposal.rows)) throw new Error('The proposal did not return typed rows.');
+  const tree = reviewList('review-tree');
+  const removed = reviewList('review-removed');
+  const nodes = new Map();
+  let blockers = 0;
+  for (const row of proposal.rows) {
+    if (typeof row?.id !== 'string' || nodes.has(row.id) || (!row.desired && !row.accepted)) throw new Error('Invalid proposal row.');
+    const { section, blocked } = proposalRow(row);
+    if (blocked) blockers++;
+    nodes.set(row.id, { row, node: el('li', '', section) });
+  }
+  for (const { row, node } of nodes.values()) {
+    if (!row.desired) { removed.append(node); continue; }
+    if (row.desired.parent == null) { tree.append(node); continue; }
+    const parent = nodes.get(row.desired.parent);
+    if (!parent?.row.desired || parent.node === node || node.contains(parent.node)) throw new Error('Invalid proposed nesting.');
+    if (!parent.children) { parent.children = reviewList('review-tree'); parent.node.append(parent.children); }
+    parent.children.append(node);
+  }
+  return { tree, removed, blockers };
+}
+function renderSpecReview(response, id, actorDefault) {
+  const operation = response?.operation;
+  const proposal = operation?.proposal;
+  const reviewToken = response?.review_token;
+  if (response?.ok !== true || response.repository_evidence !== specEvidence || !validId(id) || operation?.card?.id !== id ||
+      !validId(operation.project_id) || !Object.hasOwn(specKinds, operation.kind) || !record(proposal) ||
+      (!operation.approval && reviewToken == null)) throw new Error('The server did not return a usable spec review.');
+  const { tree, removed, blockers } = proposalTree(proposal);
+  const approved = operation.approval;
+  const body = el('div', 'editor-form spec-proposal', el('p', 'notice', evidenceWarning),
+    reviewFacts([['Spec source', specText(proposal.spec?.source)], ['Spec digest', specText(proposal.spec?.digest)],
+      ['Repository', specText(proposal.repo?.repository)], ['Commit', specText(proposal.repo?.commit)],
+      ...(proposal.operation?.UpdateBoard?.accepted ? [['Accepted spec digest', specText(proposal.operation.UpdateBoard.accepted.digest)]] : [])]),
+    el('h3', '', 'Proposed hierarchy'), tree.childElementCount ? tree : el('p', 'subtle', 'No proposed requirements.'));
+  if (removed.childElementCount) body.append(el('h3', '', 'Removed requirements'), removed);
+  body.append(disclosure('Typed proposal JSON', el('pre', '', JSON.stringify(proposal, null, 2))));
+  const tokenDisclosure = !approved && disclosure('Review token for this proposal', el('pre', '', JSON.stringify(reviewToken, null, 2)));
+  if (tokenDisclosure) body.append(tokenDisclosure);
+  const footer = el('section', 'review-footer');
+  const actions = el('div', 'editor-actions');
+  const close = specClose();
+  const reload = button('Reload stored review', () => openSpecReview(id));
+  const message = live('p', 'editor-message', '');
+  if (approved) footer.append(approvalPanel(approved));
+  else if (blockers) footer.append(el('p', 'notice', `Approval is blocked: ${blockers} ${blockers === 1 ? 'requirement needs' : 'requirements need'} resolution. Resolve the underlying inputs or board conflicts and prepare a new review.`));
+  else {
+    const [input, actorField] = specActor('Approving actor', 'Name recorded with the approval.', actorDefault);
+    const displayed = specSession();
+    const approve = button('Approve this exact proposal', async () => {
+      if (!displayed() || !body.isConnected || approve.disabled) return;
+      if (!input.value.trim()) { message.textContent = 'Enter the approving actor.'; input.focus(); return; }
+      const approveAs = input.value;
+      const active = displayed;
+      approve.disabled = input.disabled = close.disabled = reload.disabled = true;
+      specReviewDialog.dataset.busy = 'true';
+      message.textContent = 'Submitting explicit approval…';
+      try {
+        const response = await api(`${specEndpoint}/${id}/approve`, 'POST', { review_token: reviewToken, actor: approveAs });
+        if (!active()) return;
+        if (response.ok !== true || response.repository_evidence !== specEvidence || response.approval?.operation_id !== id) {
+          throw new Error('The server did not return a matching approval receipt.');
+        }
+        rememberActor(approveAs);
+        tokenDisclosure.remove();
+        specReviewDialog.querySelector('header .subtle').textContent = `Project #${operation.project_id} · Approved`;
+        footer.replaceChildren(approvalPanel(response.approval), el('div', 'editor-actions', close));
+        specReviewDialog.querySelector('.review-receipt h3').focus();
+        refreshBoard(`Approved spec review #${id}. Supplied evidence remains UNVERIFIED.`);
+      } catch (error) {
+        if (!active()) return;
+        message.textContent = `Approval was not confirmed. ${specError(error)} Reload the stored review to check its status. If the proposal is stale, prepare a new review and inspect its changes.`;
+        reload.disabled = false;
+        reload.focus();
+      } finally {
+        if (active()) {
+          close.disabled = reload.disabled = false;
+          delete specReviewDialog.dataset.busy;
+        }
+      }
+    }, 'primary');
+    footer.append(el('h3', '', 'Explicit approval'),
+      el('p', '', 'Approval applies the displayed proposal to the board. It does not verify evidence, complete work, or approve a newer proposal.'), actorField);
+    actions.append(approve);
+  }
+  actions.prepend(close, reload);
+  footer.append(message, actions);
+  body.append(footer);
+  specHeader(`${specKind(operation.kind)} review #${id}`, `Project #${operation.project_id} · ${approved ? 'Approved' : 'Review pending'}`);
+  specReviewDialog.append(body);
+}
+function approvalPanel(approval) {
+  const heading = el('h3', '', 'Approval recorded');
+  heading.tabIndex = -1;
+  const summary = map => Object.entries(map ?? {}).map(([key, value]) => `${key} → #${value}`).join('\n') || 'None';
+  const section = el('section', 'review-receipt', heading, reviewFacts([['Actor', specText(approval.attribution?.actor)],
+    ['Created cards', summary(approval.created)], ['Updated cards', summary(approval.updated)]]));
+  section.setAttribute('role', 'status');
+  return section;
+}
+
 function boot() {
   projects = document.getElementById('projects');
   view = document.getElementById('view');
   status = document.getElementById('status');
   refresh = document.getElementById('refresh');
   editor = document.getElementById('editor');
+  specReviewDialog = document.getElementById('spec-review');
+  specReviewDialog.addEventListener('cancel', event => { if (specReviewDialog.dataset.busy) event.preventDefault(); });
+  specReviewDialog.addEventListener('close', () => {
+    if (specReviewDialog.open) return;
+    specReviewDialog.replaceChildren();
+    if (document.activeElement === document.body) (view.querySelector('h2, h1') ?? refresh).focus();
+  });
   refresh.addEventListener('click', () => refreshBoard('Board refreshed.'));
   editor.addEventListener('cancel', event => { if (editor.dataset.saving) event.preventDefault(); });
   editor.addEventListener('close', () => { if (readOnly && !view.querySelector('.read-only-notice')) render(true); });
@@ -607,6 +983,12 @@ function boot() {
   window.addEventListener('hashchange', () => {
     const previousToken = token;
     consumeCredential();
+    if (token !== previousToken || (specReviewDialog.open && lastRoute?.project !== readRoute().project)) {
+      ++specDialogEpoch;
+      delete specReviewDialog.dataset.busy;
+      if (specReviewDialog.open) specReviewDialog.close();
+      specReviewDialog.replaceChildren();
+    }
     if (token !== previousToken) {
       snapshot = undefined;
       cards.clear();
@@ -615,6 +997,7 @@ function boot() {
       readOnly = false;
       delete editor.dataset.saving;
       if (editor.open) editor.close();
+
       editor.replaceChildren();
       lastRoute = undefined;
       view.replaceChildren();
