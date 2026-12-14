@@ -165,20 +165,19 @@ struct FeatureProgressLabel: View {
 }
 
 struct WaitingNotice: View {
-    let card: Card
+    let notice: CardWaitingPresentation.Notice?
 
     var body: some View {
-        if card.waitingReason != nil || card.retryEligibility != nil {
+        if let notice {
             VStack(alignment: .leading, spacing: 4) {
-                if let reason = card.waitingReason {
+                if let reason = notice.reason, let symbol = notice.reasonSymbol {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Image(systemName: card.column == "Blocked" ? "hand.raised" : "clock")
-                            .foregroundColor(.orange)
+                        Image(systemName: symbol).foregroundColor(.orange)
                         Text(verbatim: reason).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if let date = card.retryEligibility {
-                    Text("Retry eligible from \(date.formatted(date: .abbreviated, time: .standard))")
+                if let retryText = notice.retryText {
+                    Text(verbatim: retryText)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -207,7 +206,7 @@ struct CardTile: View {
                 if card.pause == "Paused" { Image(systemName: "pause.circle.fill").foregroundColor(.orange) }
                 if card.blockedDescendants > 0 { Label("\(card.blockedDescendants)", systemImage: "exclamationmark.circle").foregroundColor(.orange) }
             }.font(.caption).foregroundColor(.secondary)
-            WaitingNotice(card: card)
+            WaitingNotice(notice: CardWaitingPresentation(card: card, surface: .tile).notice)
             FeatureProgressLabel(card: card)
             HStack {
                 Text(card.childProgressText).font(.caption).foregroundColor(.secondary)

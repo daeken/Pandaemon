@@ -9,6 +9,7 @@ struct CardDetail: View {
 
     var body: some View {
         if let card = store.selected {
+            let waiting = CardWaitingPresentation(card: card, surface: .detail)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Card #\(card.id)").font(.headline)
@@ -32,11 +33,13 @@ struct CardDetail: View {
                         Text("\(card.kind) · Column: \(card.column) · revision \(card.revision)").font(.caption).foregroundColor(.secondary)
                         Text(card.childProgressText).font(.callout).foregroundColor(.secondary)
                         FeatureProgressLabel(card: card)
-                        WaitingNotice(card: card)
-                        if !card.reasons.isEmpty {
+                        WaitingNotice(notice: waiting.notice)
+                        if let warning = waiting.warning {
                             VStack(alignment: .leading, spacing: 4) {
-                                Label("Waiting on", systemImage: "exclamationmark.circle").font(.subheadline.bold()).foregroundColor(.orange)
-                                ForEach(card.reasons, id: \.self) { Text($0).font(.callout) }
+                                Label(warning.title, systemImage: warning.symbol).font(.subheadline.bold()).foregroundColor(warning.color)
+                                ForEach(Array(warning.reasons.enumerated()), id: \.offset) { _, reason in
+                                    Text(verbatim: reason).font(.callout)
+                                }
                             }
                         }
                         HStack {
