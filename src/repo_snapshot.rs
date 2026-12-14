@@ -85,6 +85,28 @@ impl fmt::Debug for TrackedSpec {
     }
 }
 
+/// Approved text borrowed only during a bounded citation scan. Intentionally
+/// not Debug; a citation can name only a line in this exact pinned blob.
+pub(crate) struct CitationText<'a> {
+    pub(crate) text: &'a str,
+    commit: &'a str,
+    path: &'a str,
+    line_count: usize,
+}
+
+impl CitationText<'_> {
+    pub(crate) fn cite_line(&self, line: u32) -> Option<EvidenceRef> {
+        (line != 0 && line as usize <= self.line_count).then(|| EvidenceRef {
+            commit: self.commit.into(),
+            path: self.path.into(),
+            lines: Some(LineRange {
+                start: line,
+                end: line,
+            }),
+        })
+    }
+}
+
 /// Diagnostics intentionally contain no repository paths, text, or Git output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotError {
@@ -155,6 +177,15 @@ impl RepoSnapshot {
     }
 
     pub fn read_spec(&self) -> Result<TrackedSpec, SnapshotError> {
+        Err(SnapshotError::UnsupportedRepository)
+    }
+
+    pub(crate) fn visit_citation_text(
+        &self,
+        _: &[&str],
+        _: usize,
+        _: impl FnMut(CitationText<'_>),
+    ) -> Result<(), SnapshotError> {
         Err(SnapshotError::UnsupportedRepository)
     }
 
@@ -271,11 +302,51 @@ mod local {
             let _offsets = self.pack_offsets.try_lock().map_err(|_| ReadFailed)?;
             let mut view = GitView::new(&self.objects, &self.packs, self.commit.len())?;
             let blob = self.find_blob(&mut view, &self.spec_path, &mut budget)?;
-            let text = read_text(&mut view, &blob, &mut budget)?;
+            let text = read_text(&mut view, &blob, MAX_BLOB, &mut budget)?;
             Ok(TrackedSpec {
                 text,
                 evidence: self.evidence(&self.spec_path, None),
             })
+        }
+
+        /// Visit only explicitly requested, independently approved citation
+        /// blobs, never the spec itself. Preflight all paths before any reads.
+        /// One Git view shares object and time budgets for the whole scan.
+        pub(crate) fn visit_citation_text(
+            &self,
+            paths: &[&str],
+            mut text_budget: usize,
+            mut visit: impl FnMut(CitationText<'_>),
+        ) -> Result<(), SnapshotError> {
+            if paths.len() > MAX_APPROVED_CITATIONS {
+                return Err(LimitExceeded);
+            }
+            for &path in paths {
+                check_path(path)?;
+                if path == self.spec_path
+                    || !self.citation_paths.iter().any(|allowed| allowed == path)
+                {
+                    return Err(DeniedPath);
+                }
+            }
+            if paths.is_empty() {
+                return Ok(());
+            }
+            let mut budget = MAX_OBJECT_BYTES;
+            let _offsets = self.pack_offsets.try_lock().map_err(|_| ReadFailed)?;
+            let mut view = GitView::new(&self.objects, &self.packs, self.commit.len())?;
+            for &path in paths {
+                let blob = self.find_blob(&mut view, path, &mut budget)?;
+                let text = read_text(&mut view, &blob, MAX_BLOB.min(text_budget), &mut budget)?;
+                text_budget -= text.len();
+                visit(CitationText {
+                    text: &text,
+                    commit: &self.commit,
+                    path,
+                    line_count: text.split_terminator('\n').count(),
+                });
+            }
+            Ok(())
         }
 
         /// A path-only citation verifies the tracked tree entry, not its blob
@@ -301,7 +372,7 @@ mod local {
             let mut view = GitView::new(&self.objects, &self.packs, self.commit.len())?;
             let blob = self.find_blob(&mut view, path, &mut budget)?;
             if let Some(range) = lines {
-                let text = read_text(&mut view, &blob, &mut budget)?;
+                let text = read_text(&mut view, &blob, MAX_BLOB, &mut budget)?;
                 if range.end as usize > text.split_terminator('\n').count() {
                     return Err(InvalidRange);
                 }
@@ -342,9 +413,10 @@ mod local {
     fn read_text(
         view: &mut GitView<'_>,
         id: &str,
+        max_bytes: usize,
         budget: &mut usize,
     ) -> Result<String, SnapshotError> {
-        let bytes = view.read_object(id, "blob", MAX_BLOB, budget)?;
+        let bytes = view.read_object(id, "blob", max_bytes, budget)?;
         // UTF-8 alone does not reject NULs or terminal control sequences.
         let text = String::from_utf8(bytes).map_err(|_| UnsupportedText)?;
         if text
