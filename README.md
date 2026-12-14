@@ -26,6 +26,18 @@ The development wrapper forwards other commands to the local `panda` executable.
 
 Questions start a separate evidence thread. The current client retrieves linked source material and verification records. It does not yet run a full conversational agent. A missed question remains available in the card's history.
 
+### Open the board in a browser
+
+With a running development board, launch the browser client from this checkout:
+
+```sh
+cargo run --locked --bin panda -- --home "$PWD/.pandaemon/host" web
+```
+
+Open the printed local URL in a private browser window. **Keep the launch URL private**: it contains a session credential that grants access to board history and card editing. Don't share or log it. The listener is local to this machine; stop it with Control-C. This stops the web client, not the supervisor.
+
+The browser uses the same cards as the CLI and Mac app. Use a current server for editing; rebuilding the CLI alone does not upgrade the running server. The browser does not start development or deploy code.
+
 ### Ordinary card content
 
 `add` and `update` accept `--description VALUE` and repeatable `--acceptance-check VALUE`. Quote shell arguments to preserve spaces and newlines; use `--description=VALUE` or `--acceptance-check=VALUE` for a value that starts with `-`. For example:

@@ -60,6 +60,10 @@ source_paths=(Cargo.toml Cargo.lock .gitignore src crates skills
     .github/workflows/verify-integration.yml tests/completed_children.rs
     tests/release_rehearsal/historical_counts.rs tests/scheduler_stall.rs
     tests/fixtures/scheduler_stop.rs)
+# Historical revisions do not contain these compile-time assets.
+if "${archive_git[@]}" cat-file -e "$revision:web" 2>/dev/null; then
+    source_paths+=(web/index.html web/app.js web/style.css)
+fi
 if (( with_recovery )); then
     # The native writer is built as a lib test; this is a cfg(test) module input.
     source_paths+=(tests/fixtures/transition_fault_hook.rs)

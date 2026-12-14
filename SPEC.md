@@ -296,7 +296,11 @@ The rows below are a proposed first backlog. Each row can become a parent card. 
 
 **Before handover** include a usable provider route, local workspace, persistent conversations, basic context recovery, explicit integration and the recovery CLI. The service must work when optional judgment tools and remote providers are unavailable, with unavailable work shown as waiting.
 
-**First work after handover** includes iOS and push delivery, remote workers and leases, remaining provider profiles, advanced checkpoints and episode retrieval, Jev-assisted checks, debate, and the browser and computer adapters. These remain product requirements. Use explicit priority and dependency changes to adjust their order. Exact replay, bidirectional workspace synchronization and a second web UI are outside the initial plan.
+**First work after handover** includes iOS and push delivery, remote workers and leases, remaining provider profiles, advanced checkpoints and episode retrieval, Jev-assisted checks, debate, and the browser and computer adapters. These remain product requirements. Use explicit priority and dependency changes to adjust their order. Exact replay and bidirectional workspace synchronization are outside the initial plan.
+
+**Updated priority: browser board and spec reconciliation.** Provide an authenticated local browser client alongside the Mac app, using the same board, history, and revision checks. Support agent-driven browser tests without requiring access to the user's desktop. Do not expose a public service or authorize deployment through the board editor.
+
+Two reviewable card types, **Create initial board from spec** and **Update board from spec changes**, compare a specification with a pinned repository and existing work. Represent individual requirements or nested scopes as appropriate. Cite evidence, distinguish implementation from verified completion, and surface conflicts or unknown coverage. Preview changes before applying them. Reconcile by stable identity rather than title, preserve manual decisions and history, and never delete work merely because the spec changed. Pilot this on an existing project in read-only mode before any migration.
 
 ## 13. Decisions to validate during implementation
 

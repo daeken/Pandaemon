@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Pandaemon · Board</title>
+  <script src="/app.js"></script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to board</a>
+  <header class="masthead">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">P</span><span>Pandaemon</span><span class="brand-divider" aria-hidden="true"></span><span class="brand-caption">Workspace</span></div>
+    <button id="refresh" class="button quiet" type="button">Refresh board</button>
+  </header>
+  <div class="shell">
+    <nav id="projects" class="sidebar" aria-label="Projects"></nav>
+    <main id="workspace" tabindex="-1">
+      <p id="status" class="status" role="status">Loading board…</p>
+      <div id="view"></div>
+    </main>
+  </div>
+  <dialog id="editor" aria-labelledby="editor-title"></dialog>
+  <noscript><p class="status">Enable JavaScript to use the Pandaemon board.</p></noscript>
+</body>
+</html>

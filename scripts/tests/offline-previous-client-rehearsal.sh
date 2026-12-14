@@ -59,8 +59,13 @@ archive_git=("${clean[@]}" /usr/bin/sandbox-exec -D "RUN=$root" -D "OPERATOR_HOM
 current=$("${archive_git[@]}" rev-parse --verify --end-of-options "${3:-HEAD}^{commit}")
 [[ $current != "$previous" ]]
 for pair in "previous:$previous" "current:$current"; do
-    "${archive_git[@]}" archive --format=tar "${pair#*:}" -- Cargo.toml Cargo.lock src crates skills \
-        .github/workflows/verify-integration.yml \
+    revision=${pair#*:}
+    source_paths=(Cargo.toml Cargo.lock src crates skills .github/workflows/verify-integration.yml)
+    # Historical clients predate the embedded web UI.
+    if "${archive_git[@]}" cat-file -e "$revision:web" 2>/dev/null; then
+        source_paths+=(web/index.html web/app.js web/style.css)
+    fi
+    "${archive_git[@]}" archive --format=tar "$revision" -- "${source_paths[@]}" \
         > "$root/${pair%%:*}.tar"
 done
 
