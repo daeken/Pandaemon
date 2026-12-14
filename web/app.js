@@ -698,7 +698,7 @@ function openSpecCreate(project) {
   });
   data.append(editControl('Review type', kind, 'Initial board requires no accepted baseline for this spec source. Update from spec compares with its last approved baseline.'),
     actorField, editControl('Import a local JSON file (optional)', file, 'Only the file you pick is read. Successful import replaces the text below; it does not submit the form.'),
-    editControl('Structured spec and observations (JSON)', json, 'Paste an object with spec and observations. Missing assessments remain Unknown.'),
+    editControl('Structured spec and observations (JSON)', json, 'Paste an object with spec and observations, or import output from panda spec-intake prepare. Any included project_id and kind must match this project and review type. Missing assessments remain Unknown.'),
     disclosure('Example input structure', el('pre', '', JSON.stringify(example, null, 2))));
   form.append(el('p', 'notice', evidenceWarning), data, message, el('div', 'editor-actions', close, submit));
   form.addEventListener('submit', async event => {
@@ -707,9 +707,17 @@ function openSpecCreate(project) {
     if (!actorInput.value.trim()) { message.textContent = 'Enter the preparing actor.'; actorInput.focus(); return; }
     let payload;
     try {
-      const { spec, observations } = parseSpecInput(json.value);
+      const input = parseSpecInput(json.value);
+      if (Object.hasOwn(input, 'project_id') && input.project_id !== project.id) {
+        throw new Error(`The supplied project_id does not match this project (#${project.id}). Open the intended project before preparing the review.`);
+      }
+      if (Object.hasOwn(input, 'kind') && input.kind !== kind.value) {
+        throw new Error(`The supplied kind does not match the selected review type (${kind.value}). Select the matching review type before preparing the review.`);
+      }
+      const { spec, observations } = input;
       payload = { actor: actorInput.value, project_id: project.id, kind: kind.value, spec, observations };
-      if (new TextEncoder().encode(JSON.stringify(payload)).length > specLimit) {
+      // The HTTP server enforces this limit on its compact, forwarded payload.
+      if (new TextEncoder().encode(JSON.stringify({ op: 'spec-operation-prepare-v1', ...payload })).length > specLimit) {
         throw new Error('The encoded request exceeds 128,000 bytes. Reduce the size of the supplied input.');
       }
     } catch (error) { message.textContent = specError(error); json.focus(); return; }
@@ -727,11 +735,11 @@ function openSpecCreate(project) {
     } catch (error) {
       if (!active()) return;
       // An interrupted or malformed response may hide a successful prepare.
-      if (!error.status || error.status >= 500) {
-        message.textContent = `Preparation could not be confirmed. Check the project board for a new review card before resubmitting. ${specError(error)}`;
-      } else {
+      if (error instanceof ApiError) {
         attempted = submit.disabled = false;
-        message.textContent = `Could not prepare the review. ${specError(error)}`;
+        message.textContent = `Could not confirm preparation. ${specError(error)} Check the project board before resubmitting.`;
+      } else {
+        message.textContent = `Preparation could not be confirmed. Check the project board for a new review card before resubmitting. ${specError(error)}`;
       }
     } finally {
       if (active()) {
