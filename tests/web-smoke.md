@@ -1,0 +1,22 @@
+# Mac browser smoke: `panda web`
+
+Run from the repository root on macOS with existing Google Chrome, Node.js 22+, a Rust toolchain and a populated Cargo cache. Build the three binaries from the **same combined revision** as the web UI you want to test. No npm dependencies or package downloads:
+
+```sh
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  cargo build --locked --offline --bins
+bash scripts/tests/web-smoke.sh target/debug
+```
+
+Use an existing toolchain's `bin` in `PATH` if the Rust version manager would otherwise try to download a toolchain. The smoke script takes prebuilt binaries; it does not invoke Cargo. `WEB_SMOKE_NODE` and `WEB_SMOKE_CHROME` can point to existing executables by absolute path (outside the operator's protected home directory). The Chrome default is the binary in `/Applications/Google Chrome.app`.
+
+The wrapper starts a private supervisor and server, imports only the supplied server into their temporary release store, explicitly pauses the disposable project, and seeds nested cards. It never uses a running Pandaemon installation, starts a worker, calls a provider, or connects to a remote service. It starts Chrome with a new profile and DevTools **pipes** (no remote debugging TCP port). All child processes inherit a clean environment and a macOS sandbox that denies non-loopback IP networking; a DevTools request gate limits app traffic further to the exact disposable origin. Chrome's own nested sandbox cannot start under this wrapper, so `--no-sandbox` is used **only inside** the inherited macOS policy. The policy denies reading the operator's home and limits writes to the private run directory and the macOS per-user temp area needed by Chrome's local profile singleton. Do not run the Node driver directly or use it with untrusted executables. Runs clean up their processes and disposable data on exit; stdout contains only sanitized milestone or failure descriptions, not credentials, browser links, or raw browser/server output.
+
+A passing run proves:
+
+- Real pointer/text input through Chrome exercises project/column and nested board navigation, details, and history. The canonical card link contains only project/card identifiers; loading a new document on reload retains the selection and authentication.
+- Browser add/edit persist exact title, multiline description, and ordered checks. An inert markup-shaped fixture stays literal and never appears as a DOM element. CLI board/history verify the same fields and revisions independently.
+- A CLI update against an open browser draft causes a real HTTP 409, not an overwrite. The draft remains editable after explicit review/rebase; saving changes only the intended field. The CLI verifies exact content and attribution including the competing write.
+- No Actor is supplied on fresh authentication in an independent tab. The last successful author survives reload in the same tab, unsaved author edits do not replace it, and changing the field results in the new CLI attribution.
+
+This is a disposable workflow smoke test, not a complete browser compatibility, accessibility, or security audit.
