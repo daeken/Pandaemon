@@ -1,5 +1,15 @@
 use panda_board::{CardContent, spec_proposal::*};
 
+fn assert_json_round_trip<T>(value: &T)
+where
+    T: std::fmt::Debug + PartialEq + serde::Serialize + serde::de::DeserializeOwned,
+{
+    let json = serde_json::to_vec(value).unwrap();
+    let restored: T = serde_json::from_slice(&json).unwrap();
+    assert_eq!(value, &restored);
+    assert_eq!(json, serde_json::to_vec(&restored).unwrap());
+}
+
 fn id(value: &str) -> RequirementId {
     RequirementId(value.into())
 }
@@ -189,6 +199,9 @@ fn initial_review_keeps_coverage_distinct_from_work_and_completion() {
         ),
     ]);
     let proposal = propose_initial(&spec, &observed, &Bindings::new()).unwrap();
+    assert_json_round_trip(&spec);
+    assert_json_round_trip(&observed); // Nonempty map with string-newtype keys.
+    assert_json_round_trip(&proposal);
     assert_eq!(proposal.operation, Operation::CreateInitialBoard);
     assert_eq!(proposal.spec, spec.reference);
     assert_eq!(proposal.repo, observed.repo);
@@ -273,6 +286,8 @@ fn update_reports_add_edit_move_remove_and_preserves_manual_decisions() {
         (SourceChange::Added, Action::Create)
     );
     let moved = row(&proposal, "single-use");
+    assert_json_round_trip(&bindings);
+    assert_json_round_trip(&proposal); // Includes conflicts, moves and retained work.
     assert_eq!(
         moved.change,
         SourceChange::Changed {
