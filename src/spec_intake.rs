@@ -2,6 +2,7 @@
 //! the truth of a supplied observation or authorization to modify a board.
 
 use crate::repo_snapshot::{LineRange, ReadPolicy, RepoSnapshot, Revision};
+use crate::spec_discovery;
 use crate::spec_markdown::{
     self, BlockKind, CandidateId, Identity, LineSpan, MarkdownOutline, RevisionMapping,
 };
@@ -33,7 +34,13 @@ pub struct SpecIntakeArgs {
 #[derive(Subcommand)]
 enum Action {
     /// Print the outline and an unreviewed mapping template as JSON.
-    Outline(PinnedArgs),
+    Outline {
+        #[command(flatten)]
+        pinned: PinnedArgs,
+        /// Opt in to unverified suggestions from this exact non-secret tracked path (repeatable).
+        #[arg(long, value_name = "PATH")]
+        scan_path: Vec<String>,
+    },
     /// Recheck the pins and emit inputs for a separate spec-operation preparation.
     Prepare {
         #[command(flatten)]
@@ -146,9 +153,18 @@ impl SpecIntakeArgs {
     /// Execute the offline command with a caller-supplied JSON output stream.
     pub fn write_to(self, output: impl Write) -> Result<()> {
         match self.action {
-            Action::Outline(args) => {
-                let (_, outline, pins) = args.open()?;
-                write_json(output, &outline_document(&outline, pins))
+            Action::Outline { pinned, scan_path } => {
+                let (_, outline, pins) = pinned.open()?;
+                let suggestions = if scan_path.is_empty() {
+                    None
+                } else {
+                    Some(citation_suggestions(&pinned, &pins, &outline, &scan_path)?)
+                };
+                let mut document = outline_document(&outline, pins);
+                if let Some(suggestions) = suggestions {
+                    document["citation_suggestions"] = serde_json::to_value(suggestions)?;
+                }
+                write_json(output, &document)
             }
             Action::Prepare {
                 pinned,
@@ -218,7 +234,67 @@ impl PinnedArgs {
     }
 }
 
-fn outline_document(outline: &MarkdownOutline, pins: Pins) -> impl Serialize + '_ {
+#[derive(Serialize)]
+struct CitationSuggestion {
+    commit: String,
+    path: String,
+    start_line: u32,
+    end_line: u32,
+    reason: String,
+}
+
+fn citation_suggestions(
+    pinned: &PinnedArgs,
+    pins: &Pins,
+    outline: &MarkdownOutline,
+    scan_paths: &[String],
+) -> Result<BTreeMap<usize, Vec<CitationSuggestion>>> {
+    let scan_paths: Vec<_> = scan_paths.iter().map(String::as_str).collect();
+    // The scan gets its own exact path policy, not the prepare citation policy.
+    let snapshot = RepoSnapshot::pin(
+        &pinned.repo,
+        Revision::Commit(&pins.repo.commit),
+        ReadPolicy {
+            spec_path: &pins.spec_path,
+            citation_paths: &scan_paths,
+        },
+    )
+    .context("cannot pin local repository for citation discovery")?;
+    let candidates = outline.candidates();
+    let titles: Vec<_> = candidates.iter().map(|c| c.title.as_str()).collect();
+    let matches = spec_discovery::discover(&snapshot, &scan_paths, &titles)
+        .context("cannot discover candidate citations")?;
+    ensure!(
+        matches.len() == candidates.len(),
+        "invalid discovery result count"
+    );
+    candidates
+        .iter()
+        .zip(matches)
+        .filter(|(_, hits)| !hits.is_empty())
+        .map(|(candidate, hits)| {
+            let suggestions = hits
+                .into_iter()
+                .map(|hit| {
+                    let lines = hit
+                        .citation
+                        .lines()
+                        .context("discovery result lacks a line range")?;
+                    Ok(CitationSuggestion {
+                        commit: hit.citation.commit().to_owned(),
+                        path: hit.citation.path().to_owned(),
+                        start_line: lines.start,
+                        end_line: lines.end,
+                        reason: hit.reason.to_string(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((candidate.id.0, suggestions))
+        })
+        .collect()
+}
+
+fn outline_document(outline: &MarkdownOutline, pins: Pins) -> serde_json::Value {
     use serde_json::json;
     fn span(span: LineSpan) -> serde_json::Value {
         json!({"start_line": span.start, "end_line": span.end})
