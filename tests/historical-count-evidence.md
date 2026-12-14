@@ -31,6 +31,8 @@ This is an opt-in extension of the existing, attempt-scoped local `Agent` `deliv
 
 The private stdio request is `{"Agent":{"op":"deliver","session":"<verification session>","result":{...}}}`. Use the definition and review from the assignment's exact immutable inputs, **not** current products read by card name. For the eventual rehearsal, use IDs from its disposable fixture and assert the answer cites those same fixture IDs and exact product revisions. The `historical_count_evidence` path is nested under that verification's integration/verification citation pair, not an independent lookup by card ID. A fixture's IDs do not identify a live board.
 
+For the [offline rehearsal](release_rehearsal/self-build.md), `panda next --ticket` and `panda deliver --ticket --file` are the local CLI boundary for the independent verifier's measured result. The generic runner's model-output parser does not pass through the reserved v1 fields: a raw model response cannot assert these observations. The rehearsal verifier exits before the fault trial or corrected promotion; its Board and single-card reads use a separate temporary fixture, never the post-deployment board.
+
 ## Exact v1 contract
 
 - `count_rules_v1`: optional, 1–2 distinct known rule IDs, allowed only on a definition. `count_cases_v1`: optional, 1–8 cases, at most 8192 compact JSON bytes, allowed only in a passing `verification-result`. Bad shape or provenance rejects the delivery; the verifier can resubmit under its still-valid session. Omit keys that are not populated (no `null` or empty arrays).
