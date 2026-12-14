@@ -74,6 +74,9 @@ def unpack(name):
             assert not path.is_absolute() and ".." not in path.parts, member.name
             assert member.isdir() or member.isfile(), member.name
             assert (path.parts[0] in {"Cargo.toml", "Cargo.lock", "src", "crates", "skills"}
+                    or (member.isdir() and path == Path("web"))
+                    or (member.isfile() and path.as_posix() in {
+                        "web/index.html", "web/app.js", "web/style.css"})
                     or path == Path(".github/workflows/verify-integration.yml")
                     or (member.isdir() and path in {Path(".github"), Path(".github/workflows")})), member.name
             archive.extract(member, repo)
