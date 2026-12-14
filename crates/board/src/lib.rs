@@ -11,6 +11,8 @@ use std::{
     time::Duration,
 };
 
+pub mod spec_proposal;
+
 pub type Id = i64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
