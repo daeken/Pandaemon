@@ -2,6 +2,7 @@
 
 // Consume the launch credential before building links or issuing requests.
 const tokenKey = 'pandaemon.web.token';
+const actorKey = 'pandaemon.web.actor';
 let token;
 function consumeCredential() {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -9,7 +10,10 @@ function consumeCredential() {
   token = params.get('token');
   params.delete('token');
   history.replaceState(null, '', location.pathname + location.search + (params.size ? `#${params}` : ''));
-  try { sessionStorage.setItem(tokenKey, token); } catch { /* In-memory fallback. */ }
+  try {
+    if (sessionStorage.getItem(tokenKey) !== token) sessionStorage.removeItem(actorKey);
+    sessionStorage.setItem(tokenKey, token);
+  } catch { /* In-memory fallback. */ }
 }
 consumeCredential();
 if (token === undefined) {
@@ -87,6 +91,9 @@ const errorText = error => unauthorized(error)
 
 const drafts = new Map();
 let actor = '';
+try {
+  if (token && sessionStorage.getItem(tokenKey) === token) actor = sessionStorage.getItem(actorKey) ?? '';
+} catch { /* Storage is optional. */ }
 let snapshot;
 let cards = new Map();
 let children = new Map();
@@ -545,6 +552,7 @@ function renderEditor(draft) {
         throw new Error('The server returned an invalid save receipt.');
       }
       actor = draft.actor;
+      try { sessionStorage.setItem(actorKey, actor); } catch { /* In-memory fallback. */ }
       drafts.delete(draft.key);
       editor.close();
       if (draft.create) {
