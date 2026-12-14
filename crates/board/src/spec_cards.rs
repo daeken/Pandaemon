@@ -16,6 +16,51 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+/// Maximum UTF-8 bytes for a durable pending review (and separately its receipt).
+pub const MAX_SPEC_OPERATION_BYTES: usize = 512 * 1024;
+
+/// Expected spec workflow failures, available via `anyhow::Error::downcast_ref`.
+/// I/O, storage/schema errors, and malformed spec inputs may remain untyped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecOperationError {
+    NotFound,
+    Stale,
+    Conflict,
+    TooLarge,
+}
+
+impl std::fmt::Display for SpecOperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "spec operation not found",
+            Self::Stale => "spec operation is stale",
+            Self::Conflict => "spec operation has a conflict",
+            Self::TooLarge => "spec operation exceeds durable size limit",
+        })
+    }
+}
+
+impl std::error::Error for SpecOperationError {}
+
+fn workflow_error(
+    kind: SpecOperationError,
+    detail: impl std::fmt::Display + Send + Sync + 'static,
+) -> anyhow::Error {
+    anyhow::Error::new(kind).context(detail)
+}
+
+fn durable_json(value: &impl Serialize) -> Result<String> {
+    let json = serde_json::to_string(value)?;
+    ensure!(
+        json.len() <= MAX_SPEC_OPERATION_BYTES,
+        workflow_error(
+            SpecOperationError::TooLarge,
+            format!("spec operation payload exceeds {MAX_SPEC_OPERATION_BYTES} bytes")
+        )
+    );
+    Ok(json)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpecOperationKind {
     InitialBoard,
@@ -23,12 +68,26 @@ pub enum SpecOperationKind {
 }
 
 impl SpecOperationKind {
+    fn from_storage_key(key: &str) -> Result<Self> {
+        match key {
+            "InitialBoard" => Ok(Self::InitialBoard),
+            "UpdateFromSpec" => Ok(Self::UpdateFromSpec),
+            _ => bail!("invalid stored spec operation kind"),
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::InitialBoard => "Create initial board from spec",
             Self::UpdateFromSpec => "Update board from spec changes",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecOperationSummary {
+    pub kind: SpecOperationKind,
+    pub approved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +174,7 @@ impl Board {
         };
         tx.execute(
             "INSERT INTO runtime_board_spec_operations(card_id,project_id,pending) VALUES(?1,?2,?3)",
-            params![card.id, project_id, serde_json::to_string(&pending)?],
+            params![card.id, project_id, durable_json(&pending)?],
         )?;
         tx.commit()?;
         Ok(SpecOperationCard {
@@ -125,6 +184,27 @@ impl Board {
             proposal,
             approval: None,
         })
+    }
+
+    /// Optional primary-key lookup for ordinary board/history listings. SQLite
+    /// extracts the kind; Rust receives only the kind and approval flag.
+    pub fn spec_operation_summary(&self, id: Id) -> Result<Option<SpecOperationSummary>> {
+        let row: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(pending,'$.kind'), approval IS NOT NULL
+             FROM runtime_board_spec_operations WHERE card_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(kind, approved)| {
+            Ok(SpecOperationSummary {
+                kind: SpecOperationKind::from_storage_key(&kind)?,
+                approved,
+            })
+        })
+        .transpose()
     }
 
     /// Read the original proposal and (if applied) its durable receipt.
@@ -160,7 +240,10 @@ impl Board {
                 && review.operation_revision == pending.operation_revision
                 && review.spec == pending.proposal.spec
                 && review.repo == pending.proposal.repo,
-            "spec review token does not match the prepared operation"
+            workflow_error(
+                SpecOperationError::Stale,
+                "spec review token does not match the prepared operation"
+            )
         );
         if let Some(receipt) = receipt {
             tx.commit()?;
@@ -171,17 +254,17 @@ impl Board {
                 && card.parent_id == Some(project_id)
                 && card.column == Column::Ideas
                 && card.pause == Pause::Paused,
-            "stale operation card"
+            workflow_error(SpecOperationError::Stale, "stale operation card")
         );
         let project = project_root(&tx, project_id)?;
         ensure!(
             project.revision == pending.project_revision,
-            "stale project revision"
+            workflow_error(SpecOperationError::Stale, "stale project revision")
         );
         let baseline = baseline(&tx, project_id, &review.spec.source)?;
         ensure!(
             baseline.as_ref().map(|(id, _)| *id) == pending.baseline_operation_id,
-            "stale spec baseline"
+            workflow_error(SpecOperationError::Stale, "stale spec baseline")
         );
         let proposal = plan(
             &tx,
@@ -193,7 +276,10 @@ impl Board {
         )?;
         ensure!(
             proposal == pending.proposal,
-            "stale proposal: bound cards or interpretation changed"
+            workflow_error(
+                SpecOperationError::Stale,
+                "stale proposal: bound cards or interpretation changed"
+            )
         );
         let mut receipt = SpecApproval {
             operation_id: id,
@@ -210,7 +296,7 @@ impl Board {
         )?;
         tx.execute(
             "UPDATE runtime_board_spec_operations SET approval=?1 WHERE card_id=?2",
-            params![serde_json::to_string(&receipt)?, id],
+            params![durable_json(&receipt)?, id],
         )?;
         bump_revision(&tx, &card, attribution)?;
         tx.commit()?;
@@ -247,7 +333,7 @@ fn read_operation(
     let (project_id, pending, approval): (Id, String, Option<String>) = conn.query_row(
         "SELECT project_id,pending,approval FROM runtime_board_spec_operations WHERE card_id=?1",
         [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).with_context(|| format!("spec operation card {id} not found"))?;
+    ).optional()?.ok_or_else(|| workflow_error(SpecOperationError::NotFound, format!("spec operation card {id} not found")))?;
     Ok((
         get_card(conn, id)?,
         project_id,
@@ -329,11 +415,14 @@ fn plan(
             if let EvidenceLink::Work { card_id, revision } = evidence.link {
                 ensure!(
                     in_project(conn, project_id, card_id)?,
-                    "work evidence is outside the project"
+                    workflow_error(
+                        SpecOperationError::Stale,
+                        "work evidence is outside the project"
+                    )
                 );
                 ensure!(
                     get_card(conn, card_id)?.revision == revision,
-                    "stale work evidence revision"
+                    workflow_error(SpecOperationError::Stale, "stale work evidence revision")
                 );
             }
         }
@@ -343,7 +432,10 @@ fn plan(
         (SpecOperationKind::InitialBoard, None) => {
             ensure!(
                 bindings.is_empty(),
-                "initial board cannot replace existing bindings"
+                workflow_error(
+                    SpecOperationError::Conflict,
+                    "initial board cannot replace existing bindings"
+                )
             );
             propose_initial(spec, observations, &bindings)
         }
@@ -351,9 +443,15 @@ fn plan(
             propose_update(accepted, spec, observations, &bindings)
         }
         (SpecOperationKind::InitialBoard, Some(_)) => {
-            bail!("spec source already has an accepted baseline")
+            bail!(workflow_error(
+                SpecOperationError::Conflict,
+                "spec source already has an accepted baseline"
+            ))
         }
-        (SpecOperationKind::UpdateFromSpec, None) => bail!("spec source has no accepted baseline"),
+        (SpecOperationKind::UpdateFromSpec, None) => bail!(workflow_error(
+            SpecOperationError::Conflict,
+            "spec source has no accepted baseline"
+        )),
     }
 }
 
@@ -390,7 +488,10 @@ fn proposed<T>(diff: &FieldDiff<T>) -> Result<Option<&T>> {
     match diff {
         FieldDiff::Keep => Ok(None),
         FieldDiff::Set { proposed, .. } => Ok(Some(proposed)),
-        FieldDiff::Conflict { .. } => bail!("unresolved spec field conflict"),
+        FieldDiff::Conflict { .. } => bail!(workflow_error(
+            SpecOperationError::Conflict,
+            "unresolved spec field conflict"
+        )),
     }
 }
 
@@ -402,8 +503,13 @@ fn check_not_active(conn: &Connection, card: &Card) -> Result<()> {
     )?;
     ensure!(
         !unended && !matches!(card.column, Column::InProgress | Column::Done),
-        "spec apply cannot alter running or completed work (card {})",
-        card.id
+        workflow_error(
+            SpecOperationError::Conflict,
+            format!(
+                "spec apply cannot alter running or completed work (card {})",
+                card.id
+            )
+        )
     );
     Ok(())
 }
@@ -434,7 +540,10 @@ fn apply(
             ids.insert(row.id.clone(), binding.card_id);
         }
         match &row.action {
-            Action::Review(reason) => bail!("{} needs unresolved review: {reason:?}", row.id.0),
+            Action::Review(reason) => bail!(workflow_error(
+                SpecOperationError::Conflict,
+                format!("{} needs unresolved review: {reason:?}", row.id.0)
+            )),
             Action::Reconcile(diff) => {
                 proposed(&diff.kind)?;
                 proposed(&diff.parent)?;
@@ -448,7 +557,10 @@ fn apply(
                 // Reparenting can change inherited pause and expose queued work.
                 ensure!(
                     !moving || card.column == Column::Ideas,
-                    "spec apply can only move Ideas cards"
+                    workflow_error(
+                        SpecOperationError::Conflict,
+                        "spec apply can only move Ideas cards"
+                    )
                 );
                 if moving || diff.kind != FieldDiff::Keep {
                     for child_id in descendants(tx, card_id)? {
@@ -456,7 +568,12 @@ fn apply(
                         ensure!(
                             !moving
                                 || (managed.contains(&child_id) && child.column == Column::Ideas),
-                            "cannot move card {card_id}: descendant {child_id} must be in the proposed spec and in Ideas"
+                            workflow_error(
+                                SpecOperationError::Conflict,
+                                format!(
+                                    "cannot move card {card_id}: descendant {child_id} must be in the proposed spec and in Ideas"
+                                )
+                            )
                         );
                         check_not_active(tx, &child)?;
                     }
@@ -557,11 +674,20 @@ fn apply(
             Action::Review(_) => unreachable!("review blockers checked before apply"),
         }
     }
-    validate_graph(tx)?;
+    validate_graph(tx).map_err(|error| {
+        if error.is::<rusqlite::Error>() {
+            error
+        } else {
+            error.context(SpecOperationError::Conflict)
+        }
+    })?;
     for (id, kind) in changed_kinds {
         ensure!(
             kind != NodeKind::Leaf || descendants(tx, id)?.is_empty(),
-            "cannot make card {id} a leaf while it still has children"
+            workflow_error(
+                SpecOperationError::Conflict,
+                format!("cannot make card {id} a leaf while it still has children")
+            )
         );
     }
     for parent in changed_parents {

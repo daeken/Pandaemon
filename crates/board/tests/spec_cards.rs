@@ -1,4 +1,7 @@
-use panda_board::spec_cards::{SpecOperationCard, SpecOperationKind::*};
+use panda_board::spec_cards::{
+    MAX_SPEC_OPERATION_BYTES, SpecOperationCard, SpecOperationError, SpecOperationKind::*,
+    SpecOperationSummary,
+};
 use panda_board::spec_proposal::{
     Action, Assessment, Coverage, Evidence, EvidenceLink, Fields, NodeKind, Observations, RepoRef,
     RequirementId, SourceChange, SpecFields, SpecRef, SpecSnapshot,
@@ -7,6 +10,165 @@ use panda_board::{
     Attribution, Board, Card, CardContent, Column, ContentPatch, PartialEdit, Pause,
 };
 use std::collections::BTreeMap;
+
+#[test]
+fn small_summary_and_typed_errors_do_not_require_deserializing_proposals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite");
+    let mut board = Board::open(&path).unwrap();
+    let project = board.create_project("Project", &actor()).unwrap();
+    assert_eq!(board.spec_operation_summary(project.id).unwrap(), None);
+    assert_eq!(
+        board.spec_operation(project.id).unwrap_err().downcast_ref(),
+        Some(&SpecOperationError::NotFound)
+    );
+    let spec = snapshot(
+        "source",
+        "digest",
+        vec![node("req", "Earlier", NodeKind::Leaf, None)],
+    );
+    let pending = prepare(&mut board, &project, &spec, true);
+    assert_eq!(
+        board.spec_operation_summary(pending.card.id).unwrap(),
+        Some(SpecOperationSummary {
+            kind: InitialBoard,
+            approved: false
+        })
+    );
+    let mut wrong = pending.review();
+    wrong.repo.commit = "wrong".into();
+    assert_eq!(
+        board
+            .approve_spec_operation(pending.card.id, &wrong, &actor())
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&SpecOperationError::Stale)
+    );
+    let receipt = board
+        .approve_spec_operation(pending.card.id, &pending.review(), &actor())
+        .unwrap();
+    assert_eq!(
+        board.spec_operation_summary(pending.card.id).unwrap(),
+        Some(SpecOperationSummary {
+            kind: InitialBoard,
+            approved: true
+        })
+    );
+    let work_id = receipt.created[&key("req")];
+    board
+        .edit_card_with_content(
+            work_id,
+            1,
+            &PartialEdit {
+                title: Some("Operator edit".into()),
+                ..Default::default()
+            },
+            &ContentPatch::default(),
+            &actor(),
+        )
+        .unwrap();
+    let next = snapshot(
+        "source",
+        "new",
+        vec![node("req", "Spec edit", NodeKind::Leaf, None)],
+    );
+    let update = prepare(&mut board, &project, &next, false);
+    assert_eq!(
+        board
+            .approve_spec_operation(update.card.id, &update.review(), &actor())
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&SpecOperationError::Conflict)
+    );
+    drop(board);
+
+    // The summary must not add columns to the existing operation table.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let columns = conn
+        .prepare("SELECT name FROM pragma_table_info('runtime_board_spec_operations') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(columns, ["card_id", "project_id", "pending", "approval"]);
+    let board = Board::open(&path).unwrap();
+    assert_eq!(
+        board.spec_operation_summary(pending.card.id).unwrap(),
+        Some(SpecOperationSummary {
+            kind: InitialBoard,
+            approved: true
+        })
+    );
+    assert_eq!(
+        board.spec_operation_summary(update.card.id).unwrap(),
+        Some(SpecOperationSummary {
+            kind: UpdateFromSpec,
+            approved: false
+        })
+    );
+    assert_eq!(board.spec_operation(update.card.id).unwrap(), update);
+    // A valid JSON payload whose proposal no longer matches the Rust type
+    // still exposes the persisted kind and receipt presence to the listing.
+    conn.execute("UPDATE runtime_board_spec_operations SET pending=json_remove(pending,'$.proposal') WHERE card_id=?1", [update.card.id]).unwrap();
+    assert!(board.spec_operation(update.card.id).is_err());
+    assert_eq!(
+        board.spec_operation_summary(update.card.id).unwrap(),
+        Some(SpecOperationSummary {
+            kind: UpdateFromSpec,
+            approved: false
+        })
+    );
+}
+
+#[test]
+fn oversized_operation_changes_neither_card_history_nor_accepted_baseline() {
+    let mut board = Board::open(":memory:").unwrap();
+    let project = board.create_project("Project", &actor()).unwrap();
+    let mut requirement = node("req", "Title", NodeKind::Leaf, None);
+    // Two-byte UTF-8 characters demonstrate that the limit counts bytes.
+    requirement.1.content.description = "é".repeat(MAX_SPEC_OPERATION_BYTES / 4 + 1);
+    let spec = snapshot("source", "one", vec![requirement]);
+    let before = board.cards().unwrap();
+    let error = board
+        .prepare_spec_operation(
+            project.id,
+            InitialBoard,
+            &spec,
+            &observations(&spec),
+            &actor(),
+        )
+        .unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&SpecOperationError::TooLarge));
+    assert_eq!(board.cards().unwrap(), before);
+    let small = snapshot(
+        "source",
+        "two",
+        vec![node("req", "Short", NodeKind::Leaf, None)],
+    );
+    let pending = prepare(&mut board, &project, &small, true);
+    let oversized_reviewer = Attribution {
+        reason: Some("x".repeat(MAX_SPEC_OPERATION_BYTES)),
+        ..actor()
+    };
+    let before = board.cards().unwrap();
+    let error = board
+        .approve_spec_operation(pending.card.id, &pending.review(), &oversized_reviewer)
+        .unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&SpecOperationError::TooLarge));
+    assert_eq!(board.cards().unwrap(), before);
+    assert_eq!(board.history(pending.card.id).unwrap().len(), 1);
+    assert!(
+        !board
+            .spec_operation_summary(pending.card.id)
+            .unwrap()
+            .unwrap()
+            .approved
+    );
+    board
+        .approve_spec_operation(pending.card.id, &pending.review(), &actor())
+        .unwrap();
+}
 
 fn actor() -> Attribution {
     Attribution::new("operator")
