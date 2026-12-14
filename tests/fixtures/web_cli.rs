@@ -211,6 +211,217 @@ fn web_real_board_and_history_match_cli_with_revision_safe_mutations() {
     web.get("/api/history/9999999").error(404);
 }
 
+const SPEC_OPERATIONS: &str = "/api/spec-operations";
+
+fn supplied_spec() -> Value {
+    let reference = json!({"source":"fixture-spec", "digest":"a".repeat(64)});
+    json!({
+        "actor":"Fixture author", "project_id":1, "kind":"InitialBoard",
+        "spec":{
+            "reference":reference,
+            "requirements":[["example",{
+                "kind":"Leaf", "parent":null, "title":"Synthetic spec requirement",
+                "content":{"description":"fixture only", "acceptance_checks":["reviewed"]},
+            }]],
+        },
+        "observations":{
+            "spec":reference,
+            "repo":{"repository":"synthetic-repository-not-on-disk", "commit":"b".repeat(40)},
+            "requirements":{"example":{"coverage":"Partial", "evidence":[{
+                "link":{"File":{"path":"missing-fixture.rs","lines":[1,2]}}, "note":"supplied only",
+            }]}},
+        },
+    })
+}
+
+#[test]
+fn web_spec_review_round_trip_requires_explicit_approval() {
+    let h = Harness::new(350);
+    h.confirmed(&h.server, "web-spec-isolated-fixture");
+    h.edit("Isolated spec project", true, "Fixture");
+    let web = Web::launch(&h);
+    let mut input = supplied_spec();
+    let prepared = web
+        .write("POST", SPEC_OPERATIONS, &input.to_string())
+        .json(201);
+    let id = prepared["operation"]["card"]["id"].as_i64().unwrap();
+    let token = &prepared["review_token"];
+    assert_eq!(prepared["ok"], true);
+    assert_eq!(prepared.as_object().unwrap().len(), 4);
+    assert_eq!(prepared["repository_evidence"], "supplied_unverified");
+    assert_eq!(prepared["operation"]["card"]["column"], "Ideas");
+    assert_eq!(prepared["operation"]["card"]["pause"], "Paused");
+    assert_eq!(prepared["operation"]["kind"], "InitialBoard");
+    assert!(prepared["operation"]["approval"].is_null());
+    let path = format!("{SPEC_OPERATIONS}/{id}");
+    let approve_path = format!("{path}/approve");
+    assert_eq!(web.get(&path).json(200), prepared);
+    let mut incorrect = token.clone();
+    incorrect["repo"]["commit"] = json!("c".repeat(40));
+    let rejected = web.write(
+        "POST",
+        &approve_path,
+        &json!({"actor":"Fixture reviewer", "review_token":incorrect}).to_string(),
+    );
+    assert!(rejected.status >= 400);
+    let status = rejected.status;
+    rejected.error(status);
+    assert_eq!(web.get(&path).json(200), prepared);
+    assert!(
+        !h.ok(&["board"])["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| { card["title"] == "Synthetic spec requirement" })
+    );
+
+    let approval_body = json!({"actor":"Fixture reviewer", "review_token":token}).to_string();
+    let receipt = web.write("POST", &approve_path, &approval_body).json(200);
+    let applied_id = receipt["approval"]["created"]["example"].as_i64().unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt.as_object().unwrap().len(), 3);
+    assert_eq!(receipt["repository_evidence"], "supplied_unverified");
+    assert_eq!(receipt["approval"]["review"], *token);
+    assert_eq!(
+        receipt["approval"]["attribution"]["actor"],
+        "Fixture reviewer"
+    );
+    let history = web.get(&format!("/api/history/{applied_id}")).json(200);
+    assert_eq!(history["card"]["title"], "Synthetic spec requirement");
+    assert_eq!(history["card"]["column"], "Ideas");
+    let read = web.get(&path).json(200);
+    assert_eq!(read["operation"]["approval"], receipt["approval"]);
+    assert_eq!(read["review_token"], *token);
+    assert_eq!(
+        web.write("POST", &approve_path, &approval_body).json(200),
+        receipt
+    );
+
+    input["kind"] = json!("UpdateFromSpec");
+    input["spec"]["reference"]["digest"] = json!("d".repeat(64));
+    input["observations"]["spec"] = input["spec"]["reference"].clone();
+    input["spec"]["requirements"][0][1]["title"] = json!("Updated synthetic requirement");
+    let updated = web
+        .write("POST", SPEC_OPERATIONS, &input.to_string())
+        .json(201);
+    assert_eq!(updated["operation"]["kind"], "UpdateFromSpec");
+    assert!(updated["operation"]["approval"].is_null());
+    let history_after_update = web.get(&format!("/api/history/{applied_id}")).json(200);
+    assert_eq!(history_after_update, history);
+
+    let update_id = updated["operation"]["card"]["id"].as_i64().unwrap();
+    h.edit("Project changed after review", true, "Fixture");
+    let rejected = web.write(
+        "POST",
+        &format!("{SPEC_OPERATIONS}/{update_id}/approve"),
+        &json!({"actor":"Fixture reviewer", "review_token":updated["review_token"]}).to_string(),
+    );
+    assert!(rejected.status >= 400);
+    let status = rejected.status;
+    rejected.error(status);
+    assert_eq!(
+        web.get(&format!("{SPEC_OPERATIONS}/{update_id}")).json(200),
+        updated
+    );
+    assert_eq!(
+        web.get(&format!("/api/history/{applied_id}")).json(200),
+        history
+    );
+}
+
+#[test]
+fn web_spec_routes_reject_untrusted_methods_credentials_and_payloads() {
+    let h = Harness::new(350);
+    let web = Web::launch(&h);
+    let read_path = "/api/spec-operations/1";
+    let approve_path = "/api/spec-operations/1/approve";
+    let host = web.host();
+    let auth = web.auth();
+    let permit = format!("{host}{auth}{}", web.origin());
+    for (method, path, wrong_method) in [
+        ("POST", SPEC_OPERATIONS, "GET"),
+        ("GET", read_path, "POST"),
+        ("POST", approve_path, "PATCH"),
+    ] {
+        web.req(method, path, &host, "").error(401);
+        web.req(method, path, &auth, "").error(403);
+        web.req(
+            method,
+            path,
+            &format!("{host}{auth}Origin: https://wrong.invalid\r\n"),
+            "",
+        )
+        .error(403);
+        let wrong = web.req(wrong_method, path, &permit, "");
+        assert_eq!(wrong.headers["allow"], method);
+        wrong.error(405);
+    }
+    for path in [
+        "/api/spec-operations/0",
+        "/api/spec-operations/01/approve",
+        "/api/spec-operations/1/approve/",
+        "/api/spec-operations/1/execute",
+        "/api/spec-operations/9223372036854775808",
+        "/api/spec-operations/../approve",
+    ] {
+        web.get(path).error(404);
+    }
+    for path in [SPEC_OPERATIONS, approve_path] {
+        web.req("POST", path, &format!("{host}{auth}"), "")
+            .error(403);
+        web.req("POST", path, &permit, "").error(415);
+        web.req(
+            "POST",
+            path,
+            &format!("{permit}Content-Type: application/json\r\n"),
+            "",
+        )
+        .error(411);
+    }
+    web.req(
+        "GET",
+        read_path,
+        &format!("{permit}Content-Length: 2\r\n"),
+        "{}",
+    )
+    .error(400);
+    let input = supplied_spec();
+    for field in ["op", "session", "operation_id", "path", "approve"] {
+        let mut bad = input.clone();
+        bad[field] = json!("not allowed");
+        web.write("POST", SPEC_OPERATIONS, &bad.to_string())
+            .error(400);
+    }
+    for (field, value) in [
+        ("kind", json!("Execute")),
+        ("actor", json!("  ")),
+        ("project_id", json!(0)),
+        ("spec", json!("some/file")),
+        ("observations", Value::Null),
+    ] {
+        let mut bad = input.clone();
+        bad[field] = value;
+        web.write("POST", SPEC_OPERATIONS, &bad.to_string())
+            .error(400);
+    }
+    let duplicate = format!(r#"{{"actor":"duplicate",{}"#, &input.to_string()[1..]);
+    web.write("POST", SPEC_OPERATIONS, &duplicate).error(400);
+    let mut large = input;
+    large["spec"]["requirements"][0][1]["content"]["description"] = json!("x".repeat(128_000));
+    web.write("POST", SPEC_OPERATIONS, &large.to_string())
+        .error(413);
+    for body in [
+        r#"{"actor":"Fixture"}"#,
+        r#"{"review_token":null,"actor":"Fixture"}"#,
+        r#"{"review_token":"wrong-type","actor":"Fixture"}"#,
+        r#"{"review_token":{"operation_id":1,"operation_revision":1,"spec":{"source":"s","digest":"d","path":"not allowed"},"repo":{"repository":"r","commit":"c"}},"actor":"Fixture"}"#,
+        r#"{"review_token":{"operation_id":2,"operation_revision":1,"spec":{"source":"s","digest":"d"},"repo":{"repository":"r","commit":"c"}},"actor":"Fixture"}"#,
+        r#"{"review_token":{"operation_id":1,"operation_revision":1,"spec":{"source":"s","digest":"d"},"repo":{"repository":"r","commit":"c"}},"actor":"Fixture","session":"untrusted"}"#,
+    ] {
+        web.write("POST", approve_path, body).error(400);
+    }
+}
+
 #[test]
 fn web_http_safeguards_and_route_allowlist() {
     // No admitted server needed for negative probes or static assets.

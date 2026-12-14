@@ -1,5 +1,10 @@
 //! Private, one-request-per-connection HTTP/1.1 subset for the embedded board UI.
+use super::spec_wire::{APPROVE, MAX_INPUT_BYTES, PREPARE, READ, SUPPLIED, exact_token};
 use anyhow::{Context, Result, anyhow};
+use panda_board::{
+    spec_cards::SpecOperationKind,
+    spec_proposal::{Observations, SpecSnapshot},
+};
 use pandaemon::{local, protocol::Request};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -100,6 +105,10 @@ const BAD: Failure = Failure(400, "invalid HTTP request");
 const UNAVAILABLE: Failure = Failure(
     503,
     "board unavailable or operation failed; check state and revision before retrying",
+);
+const SPEC_UNAVAILABLE: Failure = Failure(
+    503,
+    "spec operation unavailable or rejected; check board state before retrying",
 );
 
 struct Response {
@@ -323,6 +332,9 @@ enum Route {
     History(i64),
     Add,
     Patch(i64),
+    SpecPrepare,
+    SpecRead(i64),
+    SpecApprove(i64),
 }
 
 impl Route {
@@ -333,11 +345,19 @@ impl Route {
             "/style.css" => Self::Style,
             "/api/board" => Self::Board,
             "/api/cards" => Self::Add,
+            "/api/spec-operations" => Self::SpecPrepare,
             _ => {
                 if let Some(id) = path.strip_prefix("/api/history/").and_then(card_id) {
                     Self::History(id)
                 } else if let Some(id) = path.strip_prefix("/api/cards/").and_then(card_id) {
                     Self::Patch(id)
+                } else if let Some(path) = path.strip_prefix("/api/spec-operations/") {
+                    let not_found = Failure(404, "route not found");
+                    if let Some(id) = path.strip_suffix("/approve") {
+                        Self::SpecApprove(card_id(id).ok_or(not_found)?)
+                    } else {
+                        Self::SpecRead(card_id(path).ok_or(not_found)?)
+                    }
                 } else {
                     return Err(Failure(404, "route not found"));
                 }
@@ -347,7 +367,7 @@ impl Route {
 
     fn method(self) -> &'static str {
         match self {
-            Self::Add => "POST",
+            Self::Add | Self::SpecPrepare | Self::SpecApprove(_) => "POST",
             Self::Patch(_) => "PATCH",
             _ => "GET",
         }
@@ -428,13 +448,16 @@ impl Client {
                 local::board(&self.0.home, Request::History { id })
                     .map_err(|e| board_error(e, Some(id)))?,
             ),
+            Route::SpecRead(id) => {
+                self.spec_operation(200, false, json!({"op":READ, "operation_id":id}))?
+            }
             _ => unreachable!(),
         })
     }
 
     fn write(&self, route: Route, body: &[u8]) -> Http<Response> {
-        // Construct the only two allowed mutation payloads; never forward caller-controlled
-        // operation names, arbitrary JSON, pause/column edits, or session credentials.
+        // Construct only allowlisted payloads; never forward caller-controlled
+        // operation names, pause/column edits, or session credentials.
         let (code, id, payload) = match route {
             Route::Add => {
                 let data: Add = decode(body)?;
@@ -466,11 +489,68 @@ impl Client {
                     json!({"op":"ordinary-card-update-v1", "id":id, "expected_revision":data.expected_revision, "actor":data.actor, "title":data.title, "content":content}),
                 )
             }
+            Route::SpecPrepare => {
+                let data: SpecPrepare = decode(body)?;
+                validate(None, &data.actor)?;
+                if data.project_id <= 0 {
+                    return Err(Failure(400, "project_id must be positive"));
+                }
+                let payload = json!({
+                    "op":PREPARE, "actor":data.actor,
+                    "project_id":data.project_id, "kind":data.kind,
+                    "spec":data.spec, "observations":data.observations,
+                });
+                if payload.to_string().len() > MAX_INPUT_BYTES {
+                    return Err(Failure(
+                        413,
+                        "spec preparation exceeds the encoded size limit",
+                    ));
+                }
+                return self.spec_operation(201, false, payload);
+            }
+            Route::SpecApprove(id) => {
+                let data: SpecApprove = decode(body)?;
+                validate(None, &data.actor)?;
+                let review = exact_token(&data.review_token)
+                    .ok_or(Failure(400, "the exact review_token object is required"))?;
+                if review.operation_id != id || review.operation_revision <= 0 {
+                    return Err(Failure(400, "review token does not match the operation"));
+                }
+                return self.spec_operation(
+                    200,
+                    true,
+                    json!({
+                        "op":APPROVE, "operation_id":id,
+                        "review_token":data.review_token, "actor":data.actor,
+                    }),
+                );
+            }
             _ => unreachable!(),
         };
         let value = super::content_operation(&self.0.home, payload)
             .map_err(|e| board_error(e, Some(id)))?;
         Ok(Response::json(code, value))
+    }
+
+    fn spec_operation(&self, code: u16, approval: bool, payload: Value) -> Http<Response> {
+        let reply =
+            local::board(&self.0.home, Request::Agent(payload)).map_err(|_| SPEC_UNAVAILABLE)?;
+        let fields: &[_] = if approval {
+            &["approval"]
+        } else {
+            &["operation", "review_token"]
+        };
+        if reply["ok"] != true || reply["repository_evidence"] != SUPPLIED {
+            return Err(SPEC_UNAVAILABLE);
+        }
+        let mut body = json!({"ok":true, "repository_evidence":SUPPLIED});
+        for &field in fields {
+            if !reply[field].is_object() {
+                return Err(SPEC_UNAVAILABLE);
+            }
+            body[field] = reply[field].clone();
+        }
+        Ok(Response::json(code, body))
     }
 }
 
@@ -524,6 +604,23 @@ struct Patch {
     description: Option<String>,
     #[serde(default, deserialize_with = "present")]
     acceptance_checks: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecPrepare {
+    actor: String,
+    project_id: i64,
+    kind: SpecOperationKind,
+    spec: SpecSnapshot,
+    observations: Observations,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecApprove {
+    actor: String,
+    review_token: Value,
 }
 
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
