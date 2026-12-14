@@ -14,6 +14,8 @@ use tempfile::TempDir;
 mod storage_recovery;
 mod release_rehearsal;
 mod implementation_recovery;
+#[path = "fixtures/ordinary_content_cli.rs"]
+mod ordinary_content_cli;
 
 const SUPERVISOR: &str = env!("CARGO_BIN_EXE_panda-supervisor");
 const PANDA: &str = env!("CARGO_BIN_EXE_panda");

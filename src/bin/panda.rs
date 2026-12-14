@@ -96,6 +96,9 @@ enum Action {
         release: bool,
     },
     /// Add a child card.
+    #[command(
+        after_help = "Content sets are limited independently to 128,000 JSON-encoded bytes per field. A content write returns an id/revision receipt. Board and history return complete content when it fits; bounded reads may truncate the card list or fail. After a timeout check state and revision before retrying."
+    )]
     Add {
         parent: i64,
         #[arg(long)]
@@ -104,8 +107,13 @@ enum Action {
         actor: String,
         #[arg(long, default_value = "backlog", value_parser = ["backlog", "ideas"])]
         column: String,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Edit a card at an expected revision.
+    #[command(
+        after_help = "Content sets are limited independently to 128,000 JSON-encoded bytes per field. Omitted fields are preserved; supplied checks replace the list. A stale revision rejects the whole edit. Content writes return an id/revision receipt; board and history return complete content when it fits. After a timeout check state and revision before retrying."
+    )]
     Update {
         id: i64,
         #[arg(long)]
@@ -118,6 +126,8 @@ enum Action {
         title: Option<String>,
         #[arg(long)]
         actor: String,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Show a card's history.
     History { id: i64 },
@@ -247,6 +257,43 @@ enum Action {
               value_parser = clap::value_parser!(i64).range(1..))]
         feature_card: Option<i64>,
     },
+}
+
+/// Ordinary content is replaced exactly. Omitted options preserve fields on update.
+#[derive(clap::Args)]
+struct ContentArgs {
+    /// Replace the description (quote multiline shell arguments).
+    #[arg(long, conflicts_with = "clear_description")]
+    description: Option<String>,
+    /// Replace the ordered list; repeat for each check. An empty value stores one empty check.
+    #[arg(long = "acceptance-check", conflicts_with = "clear_acceptance_checks")]
+    acceptance_checks: Vec<String>,
+    /// Clear the description independently of the checks.
+    #[arg(long)]
+    clear_description: bool,
+    /// Clear the list (different from --acceptance-check '').
+    #[arg(long)]
+    clear_acceptance_checks: bool,
+}
+impl ContentArgs {
+    fn patch(self) -> Option<Value> {
+        let mut patch = serde_json::Map::new();
+        if self.clear_description {
+            patch.insert("description".into(), Value::Null);
+        } else if let Some(value) = self.description {
+            patch.insert("description".into(), json!(value));
+        }
+        if self.clear_acceptance_checks {
+            patch.insert("acceptance_checks".into(), Value::Null);
+        } else if !self.acceptance_checks.is_empty() {
+            patch.insert("acceptance_checks".into(), json!(self.acceptance_checks));
+        }
+        if patch.is_empty() {
+            None
+        } else {
+            Some(Value::Object(patch))
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -399,6 +446,17 @@ fn agent(home: &Path, request: Value) -> Result<Value> {
     local::board(home, Request::Agent(request))
 }
 
+fn content_operation(home: &Path, request: Value) -> Result<Value> {
+    let result = agent(home, request).context("content operation failed (requires a server that supports ordinary card content; no legacy fallback). After a timeout or transport failure, check card state and revision before retrying")?;
+    ensure!(
+        result.as_object().is_some_and(|o| o.len() == 2)
+            && result["id"].as_i64().is_some()
+            && result["revision"].as_i64().is_some(),
+        "invalid content operation receipt; check card state and revision before retrying"
+    );
+    Ok(result)
+}
+
 fn claim(home: &Path, worker: String, card: Option<i64>, ticket: &Path) -> Result<Value> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -546,15 +604,25 @@ fn main() -> Result<()> {
             title,
             actor,
             column,
-        } => local::board(
-            &home,
-            Request::Add {
-                parent,
-                title,
-                actor,
-                column,
-            },
-        )?,
+            content,
+        } => {
+            if let Some(content) = content.patch() {
+                content_operation(
+                    &home,
+                    json!({"op":"ordinary-card-add-v1", "parent":parent, "title":title, "actor":actor, "column":column, "content":content}),
+                )?
+            } else {
+                local::board(
+                    &home,
+                    Request::Add {
+                        parent,
+                        title,
+                        actor,
+                        column,
+                    },
+                )?
+            }
+        }
         Action::Update {
             id,
             revision,
@@ -562,17 +630,27 @@ fn main() -> Result<()> {
             column,
             title,
             actor,
-        } => local::board(
-            &home,
-            Request::Update {
-                id,
-                expected_revision: revision,
-                title,
-                pause,
-                column,
-                actor,
-            },
-        )?,
+            content,
+        } => {
+            if let Some(content) = content.patch() {
+                content_operation(
+                    &home,
+                    json!({"op":"ordinary-card-update-v1", "id":id, "expected_revision":revision, "pause":pause, "column":column, "title":title, "actor":actor, "content":content}),
+                )?
+            } else {
+                local::board(
+                    &home,
+                    Request::Update {
+                        id,
+                        expected_revision: revision,
+                        title,
+                        pause,
+                        column,
+                        actor,
+                    },
+                )?
+            }
+        }
         Action::History { id } => local::board(&home, Request::History { id })?,
         Action::Ask { id, message } => local::board(&home, Request::Ask { id, message })?,
         Action::Bootstrap => local::board(&home, Request::Bootstrap)?,

@@ -12,6 +12,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "fixtures/ordinary_content_server.rs"]
+mod ordinary_content_server;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_panda-server");
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WRONG_COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -29,6 +32,10 @@ impl Server {
         binary: &std::path::Path,
     ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
         let mut child = Command::new(binary)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .current_dir(dir.path())
             .arg("--generation")
             .arg(generation.to_string())
@@ -66,6 +73,9 @@ impl Server {
         assert!(matches!(self.exchange(Request::Admit), Reply::Ok));
     }
     fn exchange(&mut self, request: Request) -> Reply {
+        self.exchange_wire(request)
+    }
+    fn exchange_wire(&mut self, request: impl serde::Serialize) -> Reply {
         serde_json::to_writer(&mut self.input, &request).unwrap();
         self.input.write_all(b"\n").unwrap();
         self.input.flush().unwrap();
@@ -75,6 +85,7 @@ impl Server {
             0,
             "server exited unexpectedly"
         );
+        assert!(line.ends_with('\n') && line.len() <= 900_001, "invalid reply frame");
         serde_json::from_str(&line).unwrap()
     }
     fn value(&mut self, request: Request) -> Value {

@@ -1,8 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use panda_board::{Attribution, Board, Card, Column, Dependency, Edit, Pause};
+use panda_board::{
+    Attribution, Board, Card, CardContent, Column, ContentPatch, ContentUpdate, Dependency, Edit,
+    PartialEdit, Pause,
+};
 use panda_transcript::{EventInput, Operation, OperationPhase, Transcript};
 use pandaemon::protocol::{Reply, Request, VERSION};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,7 +47,11 @@ fn limit_history(value: &mut Value) -> Result<()> {
             }
         }
     }
-    while serde_json::to_vec(value)?.len() > MAX_HISTORY_BYTES {
+    loop {
+        value["truncated"] = Value::Object(omitted.clone());
+        if serde_json::to_vec(value)?.len() <= MAX_HISTORY_BYTES {
+            break;
+        }
         let field = fields
             .iter()
             .copied()
@@ -57,6 +65,63 @@ fn limit_history(value: &mut Value) -> Result<()> {
     }
     value["truncated"] = Value::Object(omitted);
     Ok(())
+}
+
+const MAX_CONTENT_FIELD_BYTES: usize = 128_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentAdd {
+    op: String,
+    parent: i64,
+    title: String,
+    actor: String,
+    column: String,
+    content: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentEdit {
+    op: String,
+    id: i64,
+    expected_revision: i64,
+    actor: String,
+    title: Option<String>,
+    pause: Option<String>,
+    column: Option<String>,
+    content: Value,
+}
+fn content_patch(value: Value) -> Result<ContentPatch> {
+    let object = value.as_object().context("content must be an object")?;
+    ensure!(
+        object
+            .keys()
+            .all(|key| key == "description" || key == "acceptance_checks"),
+        "unknown content field"
+    );
+    fn field<T: serde::de::DeserializeOwned>(
+        object: &serde_json::Map<String, Value>,
+        key: &str,
+    ) -> Result<ContentUpdate<T>> {
+        match object.get(key) {
+            None => Ok(ContentUpdate::Keep),
+            Some(Value::Null) => Ok(ContentUpdate::Clear),
+            Some(value) => {
+                ensure!(
+                    serde_json::to_vec(value)?.len() <= MAX_CONTENT_FIELD_BYTES,
+                    "{key} exceeds the content size limit"
+                );
+                Ok(ContentUpdate::Set(
+                    serde_json::from_value(value.clone())
+                        .with_context(|| format!("invalid {key}"))?,
+                ))
+            }
+        }
+    }
+    Ok(ContentPatch {
+        description: field(object, "description")?,
+        acceptance_checks: field(object, "acceptance_checks")?,
+    })
 }
 
 fn validate_text(value: &str, name: &str, max: usize) -> Result<()> {
@@ -124,7 +189,9 @@ fn board_snapshot(
     let total_cards = all.len();
     let returned_cards = cards.len();
     let omitted = total_cards - returned_cards;
-    Ok(json!({"cards": cards, "returned_cards": returned_cards, "truncated": omitted, "total_cards": total_cards}))
+    Ok(
+        json!({"cards": cards, "returned_cards": returned_cards, "truncated": omitted, "total_cards": total_cards}),
+    )
 }
 
 fn now_seconds() -> Result<i64> {
@@ -189,6 +256,18 @@ impl Server {
         Ok(value)
     }
 
+    fn content_card(
+        &self,
+        card: &Card,
+        content: &CardContent,
+        now: i64,
+        counts: (usize, usize),
+    ) -> Result<Value> {
+        let mut value = self.board_card(card, now, counts)?;
+        value["ordinary_content"] = serde_json::to_value(content)?;
+        Ok(value)
+    }
+
     fn transcript(&self, id: i64) -> Result<Transcript> {
         self.board.get_card(id)?;
         fs::create_dir_all("transcripts")?;
@@ -208,7 +287,7 @@ impl Server {
     }
 
     fn history(&self, id: i64) -> Result<Value> {
-        let card = self.board.get_card(id)?;
+        let (card, content) = self.board.card_with_content(id)?;
         let attempts = self.board.attempts(id)?;
         let products = self.board.products(id)?;
         let mut pending: Vec<_> = attempts
@@ -235,7 +314,7 @@ impl Server {
             input_products.push(product);
         }
         let mut result = json!({
-            "card": self.board_card(&card, now_seconds()?, self.board.child_counts(card.id)?)?,
+            "card": self.content_card(&card, &content, now_seconds()?, self.board.child_counts(card.id)?)?,
             "events": self.events(id)?,
             "revisions": self.board.history(id)?,
             "products": products,
@@ -532,9 +611,14 @@ impl Server {
                     scheduler_stop::before_board(&self.scheduler)?;
                 }
                 let now = now_seconds()?;
-                let all = self.board.cards()?;
+                let pairs = self.board.cards_with_content()?;
+                let all: Vec<_> = pairs.iter().map(|(card, _)| card.clone()).collect();
+                let content: HashMap<_, _> = pairs
+                    .iter()
+                    .map(|(card, content)| (card.id, content))
+                    .collect();
                 Ok(Reply::Card(board_snapshot(&all, |card, counts| {
-                    self.board_card(card, now, counts)
+                    self.content_card(card, content[&card.id], now, counts)
                 })?))
             }
             Request::Add {
@@ -603,6 +687,53 @@ impl Server {
             Request::Agent(payload) => {
                 self.require_admitted()?;
                 ensure!(!self.rehearse, "agents are unavailable during rehearsal");
+                if payload["op"] == "ordinary-card-add-v1" {
+                    let request: ContentAdd = serde_json::from_value(payload)?;
+                    ensure!(request.op == "ordinary-card-add-v1", "invalid operation");
+                    validate_text(&request.title, "title", 4096)?;
+                    validate_text(&request.actor, "actor", 256)?;
+                    let column = parse_column(&request.column, false)?;
+                    let patch = content_patch(request.content)?;
+                    let card = self.board.create_card_with_content(
+                        request.parent,
+                        &request.title,
+                        column,
+                        &patch,
+                        &Attribution::new(request.actor),
+                    )?;
+                    return Ok(Reply::Card(
+                        json!({"id": card.id, "revision": card.revision}),
+                    ));
+                }
+                if payload["op"] == "ordinary-card-update-v1" {
+                    let request: ContentEdit = serde_json::from_value(payload)?;
+                    ensure!(request.op == "ordinary-card-update-v1", "invalid operation");
+                    if let Some(title) = &request.title {
+                        validate_text(title, "title", 4096)?;
+                    }
+                    validate_text(&request.actor, "actor", 256)?;
+                    let patch = content_patch(request.content)?;
+                    let edit = PartialEdit {
+                        title: request.title,
+                        pause: request.pause.as_deref().map(parse_pause).transpose()?,
+                        column: request
+                            .column
+                            .as_deref()
+                            .map(|v| parse_column(v, true))
+                            .transpose()?,
+                        parent_id: None,
+                    };
+                    let card = self.board.edit_card_with_content(
+                        request.id,
+                        request.expected_revision,
+                        &edit,
+                        &patch,
+                        &Attribution::new(request.actor),
+                    )?;
+                    return Ok(Reply::Card(
+                        json!({"id": card.id, "revision": card.revision}),
+                    ));
+                }
                 // Keep the request in the existing Agent envelope so the
                 // stable supervisor can forward it without a protocol update.
                 if payload["op"] == pandaemon::runtime::release::EVIDENCE_OP {
@@ -804,12 +935,9 @@ mod tests {
             generation: 1,
             rehearse: false,
         })?;
-        server.board.create_card(
-            1,
-            "second",
-            Column::Backlog,
-            &Attribution::new("test"),
-        )?;
+        server
+            .board
+            .create_card(1, "second", Column::Backlog, &Attribution::new("test"))?;
         let request = serde_json::to_vec(&Request::Board)?;
         let reply = server.handle(serde_json::from_slice(&request)?)?;
         let wire = serde_json::to_vec(&reply)?;

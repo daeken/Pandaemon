@@ -83,7 +83,7 @@ pub struct Card {
 
 /// Board-owned ordinary card content. Missing content rows read as these empty defaults.
 /// This is separate from runtime feature briefs and is not part of card history.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardContent {
     pub description: String,
     pub acceptance_checks: Vec<String>,
@@ -142,6 +142,15 @@ pub struct Edit {
     pub column: Column,
     pub pause: Pause,
     pub parent_id: Option<Id>,
+}
+/// Optional ordinary fields for an atomic mixed edit; omitted values are
+/// resolved under the transaction's write lock.
+#[derive(Debug, Clone, Default)]
+pub struct PartialEdit {
+    pub title: Option<String>,
+    pub column: Option<Column>,
+    pub pause: Option<Pause>,
+    pub parent_id: Option<Option<Id>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
@@ -454,6 +463,30 @@ impl Board {
         }
         Ok(cards)
     }
+    /// Return cards and ordinary content from the same SQLite statement snapshot.
+    pub fn cards_with_content(&self) -> Result<Vec<(Card, CardContent)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT c.id,c.parent_id,c.title,c.column_name,c.pause,c.revision,x.description,x.acceptance_checks FROM cards c LEFT JOIN runtime_board_card_content x ON x.card_id=c.id ORDER BY c.id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let column: String = row.get(3)?;
+            let pause: String = row.get(4)?;
+            result.push((
+                Card {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    column: Column::parse(&column)?,
+                    pause: Pause::parse(&pause)?,
+                    revision: row.get(5)?,
+                },
+                decode_content(row.get(6)?, row.get(7)?)?,
+            ));
+        }
+        Ok(result)
+    }
     /// Return (completed, total) direct children, excluding Ideas.
     /// A missing parent or a database read failure is an error, not an empty board.
     pub fn child_counts(&self, id: Id) -> Result<(usize, usize)> {
@@ -594,15 +627,49 @@ impl Board {
         edit: &Edit,
         a: &Attribution,
     ) -> Result<Card> {
-        ensure!(
-            !edit.title.trim().is_empty() && !a.actor.trim().is_empty(),
-            "title and actor are required"
-        );
+        self.edit_card_with_content(
+            id,
+            expected_revision,
+            &PartialEdit {
+                title: Some(edit.title.clone()),
+                column: Some(edit.column),
+                pause: Some(edit.pause),
+                parent_id: Some(edit.parent_id),
+            },
+            &ContentPatch::default(),
+            a,
+        )
+    }
+    /// Atomically edit ordinary fields and content under one expected revision.
+    /// An explicit content update is forbidden on project roots. Omitted content
+    /// is resolved inside the write transaction, not from an earlier snapshot.
+    pub fn edit_card_with_content(
+        &mut self,
+        id: Id,
+        expected_revision: i64,
+        fields: &PartialEdit,
+        patch: &ContentPatch,
+        a: &Attribution,
+    ) -> Result<Card> {
+        ensure!(!a.actor.trim().is_empty(), "actor is required");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old = get_card(&tx, id)?;
         ensure!(old.revision == expected_revision, "revision conflict");
+        let edit = Edit {
+            title: fields.title.clone().unwrap_or_else(|| old.title.clone()),
+            column: fields.column.unwrap_or(old.column),
+            pause: fields.pause.unwrap_or(old.pause),
+            parent_id: fields.parent_id.unwrap_or(old.parent_id),
+        };
+        ensure!(!edit.title.trim().is_empty(), "title is required");
+        let has_content = !matches!(&patch.description, ContentUpdate::Keep)
+            || !matches!(&patch.acceptance_checks, ContentUpdate::Keep);
+        ensure!(
+            !has_content || old.parent_id.is_some(),
+            "projects do not have card content"
+        );
         ensure!(
             !matches!(edit.column, Column::Done | Column::InProgress) || edit.column == old.column,
             "running and done transitions require a claim"
@@ -614,7 +681,17 @@ impl Board {
         if let Some(p) = edit.parent_id {
             get_card(&tx, p)?;
         }
-        tx.execute("UPDATE cards SET parent_id=?1,title=?2,column_name=?3,pause=?4,revision=revision+1 WHERE id=?5",params![edit.parent_id,edit.title,edit.column.as_str(),edit.pause.as_str(),id])?;
+        let next = expected_revision
+            .checked_add(1)
+            .context("card revision overflow")?;
+        if has_content {
+            let mut content = read_content(&tx, id)?;
+            patch.apply(&mut content);
+            write_content(&tx, id, &content)?;
+        }
+        ensure!(tx.execute("UPDATE cards SET parent_id=?1,title=?2,column_name=?3,pause=?4,revision=?5 WHERE id=?6 AND revision=?7",
+            params![edit.parent_id, edit.title, edit.column.as_str(), edit.pause.as_str(), next, id, expected_revision])? == 1,
+            "revision conflict");
         validate_graph(&tx)?;
         let card = get_card(&tx, id)?;
         save_revision(&tx, &card, a)?;

@@ -26,6 +26,24 @@ The development wrapper forwards other commands to the local `panda` executable.
 
 Questions start a separate evidence thread. The current client retrieves linked source material and verification records. It does not yet run a full conversational agent. A missed question remains available in the card's history.
 
+### Ordinary card content
+
+`add` and `update` accept `--description VALUE` and repeatable `--acceptance-check VALUE`. Quote shell arguments to preserve spaces and newlines; use `--description=VALUE` or `--acceptance-check=VALUE` for a value that starts with `-`. For example:
+
+```sh
+./scripts/dev.sh add 1 --title 'Prepare release' --actor Sera \
+  --description 'First line
+Second line' --acceptance-check '  check one  ' --acceptance-check ''
+./scripts/dev.sh update 2 --revision 1 --actor Sera --acceptance-check 'replacement'
+./scripts/dev.sh update 2 --revision 2 --actor Sera --clear-acceptance-checks --clear-description
+```
+
+On update each supplied field replaces its entire previous value; repeated checks form an ordered list, not an append. Omitted fields stay unchanged; on creation they start empty. An empty check is one empty string, whereas `--clear-acceptance-checks` removes all checks. `--clear-description` sets the description to empty. A set flag conflicts with its clear flag. Project roots cannot have content edits. Ordinary content is independent of reviewed feature inputs and plan products.
+
+Board cards and the `history` card expose `ordinary_content` with `description` and `acceptance_checks`; the existing runtime description remains separate. Each supplied description's JSON-encoded string and supplied checks' JSON-encoded array is limited independently to 128,000 UTF-8 bytes, including JSON escaping. Omitted oversized existing fields can still be kept, and clearing is allowed. Board responses contain a bounded prefix of complete cards; an individually oversized card or an irreducibly oversized history returns an error instead of clipping content. Content writes return only an ID and committed revision receipt; use board or history to read content. An expected-revision conflict rejects the entire update. A timeout or downstream failure after a request may mean it committed: check card state and revision before retrying, rather than replaying blindly. Older servers do not support content writes; upgrade the server before using these flags.
+
+The private supervised protocol uses `Agent` operations `ordinary-card-add-v1` and `ordinary-card-update-v1` for content writes. These take the ordinary add or update parameters plus a `content` object: omit a key to keep it, use `null` to clear it, or supply its exact string or string-list value. Legacy `Add` and `Update` requests and their reply shapes stay unchanged. The CLI does not retry a content operation as a legacy request.
+
 ## Plan the next feature
 
 Use a stable ID to give the planner a request. Repeating an identical request returns the same cards. A different brief needs a different ID.

@@ -1,7 +1,7 @@
 use panda_board::{
     Attribution, Board, Card, CardContent, Column, ContentPatch,
     ContentUpdate::{Clear, Keep, Set},
-    Dependency, Edit, Pause, SeedCard, SeedParent,
+    Dependency, Edit, PartialEdit, Pause, SeedCard, SeedParent,
 };
 use rusqlite::{Connection, params};
 use std::path::Path;
@@ -24,6 +24,131 @@ fn assert_reopen(path: &Path, id: i64, expected: &CardContent) -> anyhow::Result
     assert_eq!(&board.card_with_content(id)?.1, expected);
     Ok(board)
 }
+#[test]
+fn mixed_edits_are_single_revision_fenced_and_rollback_on_history_failure() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("board.sqlite");
+    let actor = Attribution::new("mixed");
+    let mut board = Board::open(&path)?;
+    let root = board.create_project("root", &actor)?;
+    let card = board.create_card_with_content(
+        root.id,
+        "before",
+        Column::Backlog,
+        &patch("old", &["one"]),
+        &actor,
+    )?;
+    let claim = board.claim(card.id, "worker", 10, 100)?;
+    let edit = PartialEdit {
+        title: Some("after".into()),
+        column: Some(Column::Blocked),
+        pause: Some(Pause::Paused),
+        parent_id: None,
+    };
+    let updated = board.edit_card_with_content(
+        card.id,
+        card.revision,
+        &edit,
+        &patch("new", &["two"]),
+        &actor,
+    )?;
+    assert_eq!(updated.revision, card.revision + 1);
+    assert_eq!(updated.title, "after");
+    assert_eq!(
+        board.card_with_content(card.id)?.1,
+        content("new", &["two"])
+    );
+    assert_eq!(board.history(card.id)?.len(), 2);
+    assert!(board.complete(&claim, 11).is_err());
+    let before = board.card_with_content(card.id)?;
+    let history = board.history(card.id)?;
+    assert!(
+        board
+            .edit_card_with_content(
+                card.id,
+                card.revision,
+                &edit,
+                &patch("stale", &["bad"]),
+                &actor
+            )
+            .is_err()
+    );
+    assert_eq!(board.card_with_content(card.id)?, before);
+    assert_eq!(board.history(card.id)?, history);
+    let db = Connection::open(&path)?;
+    db.execute_batch("CREATE TRIGGER fail_mixed_history BEFORE INSERT ON card_history BEGIN SELECT RAISE(ABORT, 'injected'); END;")?;
+    let edit2 = PartialEdit {
+        title: Some("must rollback".into()),
+        ..edit
+    };
+    assert!(
+        board
+            .edit_card_with_content(
+                card.id,
+                updated.revision,
+                &edit2,
+                &patch("must rollback", &["bad"]),
+                &actor
+            )
+            .is_err()
+    );
+    assert_eq!(board.card_with_content(card.id)?, before);
+    assert_eq!(board.history(card.id)?, history);
+    Ok(())
+}
+
+#[test]
+fn competing_mixed_edits_never_commit_partial_values() -> anyhow::Result<()> {
+    use std::sync::{Arc, Barrier};
+    let dir = tempdir()?;
+    let path = dir.path().join("board.sqlite");
+    let mut board = Board::open(&path)?;
+    let actor = Attribution::new("seed");
+    let root = board.create_project("root", &actor)?;
+    let card = board.create_card(root.id, "start", Column::Backlog, &actor)?;
+    let gate = Arc::new(Barrier::new(3));
+    let threads: Vec<_> = ["one", "two"]
+        .into_iter()
+        .map(|value| {
+            let path = path.clone();
+            let gate = gate.clone();
+            let card = card.clone();
+            std::thread::spawn(move || {
+                let mut board = Board::open(path).unwrap();
+                let edit = PartialEdit {
+                    title: Some(value.into()),
+                    ..Default::default()
+                };
+                gate.wait();
+                board
+                    .edit_card_with_content(
+                        card.id,
+                        card.revision,
+                        &edit,
+                        &patch(value, &[value]),
+                        &Attribution::new(value),
+                    )
+                    .is_ok()
+            })
+        })
+        .collect();
+    gate.wait();
+    let wins = threads
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(|won| *won)
+        .count();
+    assert_eq!(wins, 1);
+    let (after, content) = board.card_with_content(card.id)?;
+    assert_eq!(after.revision, 2);
+    assert_eq!(after.title, content.description);
+    assert_eq!(content.acceptance_checks, vec![after.title.clone()]);
+    let history = board.history(card.id)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].attribution.actor, after.title);
+    Ok(())
+}
+
 fn metadata(path: &Path) -> anyhow::Result<Vec<(i64, String, String)>> {
     let db = Connection::open(path)?;
     let mut s = db.prepare("SELECT card_id,job_key,job FROM runtime_meta ORDER BY card_id")?;

@@ -17,6 +17,13 @@ last_tick = 0
 try:
     for line in sys.stdin:
         request = json.loads(line)
+        if mode == 'unsupported-content' and isinstance(request, dict):
+            agent = request.get('Agent')
+            if isinstance(agent, dict) and agent.get('op') in (
+                    'ordinary-card-add-v1', 'ordinary-card-update-v1'):
+                # The pre-content server takes these through its worker-session path.
+                print(json.dumps({'Error': 'session required'}), flush=True)
+                continue
         child.stdin.write(line)
         child.stdin.flush()
         response = child.stdout.readline()
@@ -30,7 +37,11 @@ try:
                 health['tick'] = last_tick
             else:
                 last_tick = health['tick']
-        print(json.dumps(value), flush=True)
+            print(json.dumps(value), flush=True)
+        else:
+            # Preserve UTF-8 and exact framing for all ordinary replies.
+            sys.stdout.write(response)
+            sys.stdout.flush()
         if request == 'Admit':
             admitted = True
         if admitted and mode == 'exit-on-trigger' and os.path.exists(

@@ -5,7 +5,11 @@ content together. `Board::card_with_content` returns the `Card` and its
 `CardContent` from the same SQLite snapshot. `Board::edit_card_content` takes
 an expected card revision and records one attributed revision atomically with
 the patch, including for a no-op. Use the revision from the paired read for
-read/modify/write. Older claims are fenced just as for other card edits.
+read/modify/write. `Board::cards_with_content` returns the board's ordinary
+cards and content from one statement snapshot. `Board::edit_card_with_content`
+accepts a `PartialEdit` and content patch, resolving omitted fields inside one
+revision-checked transaction and recording a single attributed revision. Older
+claims are fenced just as for other card edits.
 
 Each field has its own `ContentUpdate`: `Keep` (default) preserves it; `Set`
 replaces it exactly; `Clear` restores the empty value. On creation `Keep` and
