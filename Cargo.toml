@@ -23,6 +23,7 @@ default-run = "panda"
 # an entry point for the real server instead of routing argv through libtest.
 [[test]]
 name = "scheduler_stall"
+path = "tests/scheduler_stall.rs"
 harness = false
 
 [dependencies]
