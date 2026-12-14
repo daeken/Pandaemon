@@ -12,12 +12,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::Path,
     sync::mpsc::{self, Sender},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[path = "panda_server/spec_rpc.rs"]
+mod spec_rpc;
+#[path = "panda_spec_wire/mod.rs"]
+mod spec_wire;
 
 #[cfg(test)]
 #[path = "../../tests/fixtures/scheduler_stop.rs"]
@@ -236,6 +241,9 @@ impl Server {
         let mut value = self.counted_card(card, counts)?;
         value["blocked_descendants"] = json!(self.board.blocked_descendants(card.id)?);
         value["reasons"] = json!(self.board.eligibility(card.id, now)?.reasons);
+        if let Some(summary) = spec_rpc::summary(&self.board, card.id)? {
+            value["spec_operation"] = summary;
+        }
         let metadata = pandaemon::runtime::metadata(card.id)?;
         if metadata["key"] == "verify"
             && metadata["kind"] == "verification"
@@ -685,6 +693,11 @@ impl Server {
                 Ok(Reply::Card(pandaemon::runtime::bootstrap(&mut self.board)?))
             }
             Request::Agent(payload) => {
+                if let Some(reply) =
+                    spec_rpc::dispatch(&mut self.board, self.admitted && !self.rehearse, &payload)
+                {
+                    return Ok(Reply::Card(reply));
+                }
                 self.require_admitted()?;
                 ensure!(!self.rehearse, "agents are unavailable during rehearsal");
                 if payload["op"] == "ordinary-card-add-v1" {
@@ -810,13 +823,18 @@ fn main() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line.context("read request")?;
-        let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => server
-                .handle(request)
-                .unwrap_or_else(|e| Reply::Error(format!("{e:#}"))),
-            Err(e) => Reply::Error(format!("invalid request: {e}")),
+    let mut input = stdin.lock();
+    let mut line = Vec::new();
+    while let Some(oversized) = spec_rpc::request_frame(&mut input, &mut line)? {
+        let reply = if oversized {
+            Reply::Error("request exceeds the size limit".into())
+        } else {
+            match serde_json::from_slice::<Request>(&line) {
+                Ok(request) => server
+                    .handle(request)
+                    .unwrap_or_else(|e| Reply::Error(format!("{e:#}"))),
+                Err(e) => Reply::Error(format!("invalid request: {e}")),
+            }
         };
         let mut bytes = serde_json::to_vec(&reply)?;
         if bytes.len() > MAX_REPLY_BYTES {

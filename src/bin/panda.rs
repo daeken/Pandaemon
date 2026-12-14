@@ -3,6 +3,10 @@ use clap::{Parser, Subcommand};
 use pandaemon::{auth, local, protocol::Request, releases, runtime::GUARDED_FEATURE_OP};
 use serde_json::{Value, json};
 
+#[path = "panda/spec_cli.rs"]
+mod spec_cli;
+#[path = "panda_spec_wire/mod.rs"]
+mod spec_wire;
 #[path = "panda/web.rs"]
 mod web;
 use std::{
@@ -134,6 +138,9 @@ enum Action {
         #[command(flatten)]
         content: ContentArgs,
     },
+    /// Prepare, inspect, or explicitly approve a spec operation on the local board.
+    #[command(subcommand)]
+    Spec(spec_cli::SpecAction),
     /// Show a card's history.
     History { id: i64 },
     /// Start or continue a card discussion.
@@ -657,6 +664,7 @@ fn main() -> Result<()> {
                 )?
             }
         }
+        Action::Spec(action) => return spec_cli::run(&home, action),
         Action::History { id } => local::board(&home, Request::History { id })?,
         Action::Ask { id, message } => local::board(&home, Request::Ask { id, message })?,
         Action::Bootstrap => local::board(&home, Request::Bootstrap)?,
