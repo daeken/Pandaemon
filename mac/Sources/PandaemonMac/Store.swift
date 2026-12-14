@@ -15,23 +15,48 @@ final class Store: ObservableObject {
     @Published var answer = ""
     @Published var status = ""
     @Published var detailLoading = false
+    // Drafts survive selection and board navigation; they are never keyed by view lifetime.
+    @Published private(set) var contentDrafts: [Int: ContentDraft] = [:]
+    private var contentError: String?
+    private var pendingAdd: AddDraft?
     private let cli = CLI()
     private let loadBoard: () throws -> Board
     private let runMutation: ([String]) throws -> Data
     private let boardQueue: DispatchQueue
+    private let readHistory: (Int) throws -> String
 
     init(loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil,
-         boardQueue: DispatchQueue = .global(qos: .userInitiated)) {
+         boardQueue: DispatchQueue = .global(qos: .userInitiated), readHistory: ((Int) throws -> String)? = nil) {
         let cli = CLI()
         self.loadBoard = loadBoard ?? { try cli.board() }
         self.runMutation = runMutation ?? { try cli.run($0) }
         self.boardQueue = boardQueue
+        self.readHistory = readHistory ?? { try cli.formattedJSON(["history", String($0)]) }
     }
 
     private func apply(_ board: Board) {
         cards = board.cards
         truncated = board.truncated
         totalCards = board.totalCards
+        if !contentDrafts.isEmpty {
+            let byID = Dictionary(board.cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            contentDrafts = contentDrafts.mapValues { current in
+                var draft = current
+                draft.observe(byID[draft.cardID])
+                return draft
+            }
+        }
+        if let card = selected { beginContent(card) }
+        if let draft = pendingAdd, let receipt = draft.receipt {
+            if let card = board.cards.first(where: { $0.id == receipt.id && $0.revision >= receipt.revision }),
+               draft.matches(card) {
+                draft.completed = true
+                draft.notice = nil
+                pendingAdd = nil
+            } else {
+                draft.notice = "Add acknowledged as #\(receipt.id), but its content could not be verified. The card may be omitted, changed, or on an incompatible server. Refresh or inspect it; do not Add again."
+            }
+        }
     }
 
     private var detailGeneration = 0
@@ -61,9 +86,20 @@ final class Store: ObservableObject {
                     switch result {
                     case .success(let board):
                         self.apply(board)
-                        self.error = nil
+                        self.error = self.contentError
                         if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
-                    case .failure(let error): self.error = error.localizedDescription
+                    case .failure(let error):
+                        let message = "Refresh failed: \(error.localizedDescription)"
+                        self.error = self.contentError.map { $0 + " " + message } ?? error.localizedDescription
+                        for id in Array(self.contentDrafts.keys) {
+                            guard var draft = self.contentDrafts[id], draft.needsReview else { continue }
+                            draft.currentAvailable = false
+                            draft.refreshError = message
+                            self.contentDrafts[id] = draft
+                        }
+                        if let draft = self.pendingAdd, let receipt = draft.receipt {
+                            draft.notice = "Add acknowledged as #\(receipt.id), but not verified. " + message
+                        }
                     }
                 }
                 // Even a stale completion must let the pending refresh run.
@@ -76,15 +112,19 @@ final class Store: ObservableObject {
     }
 
     func open(_ id: Int) { currentID = id; selectedID = nil; history = ""; answer = "" }
-    func select(_ id: Int) { selectedID = id; history = ""; answer = ""; loadHistory(id) }
+    func select(_ id: Int) {
+        selectedID = id; history = ""; answer = ""
+        if let card = selected { beginContent(card) }
+        loadHistory(id)
+    }
 
     func loadHistory(_ id: Int) {
         detailGeneration += 1
         let generation = detailGeneration
         detailLoading = true
-        let cli = cli
+        let readHistory = readHistory
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try cli.formattedJSON(["history", String(id)]) }
+            let result = Result { try readHistory(id) }
             DispatchQueue.main.async {
                 guard self.detailGeneration == generation, self.selectedID == id else { return }
                 self.detailLoading = false
@@ -104,7 +144,7 @@ final class Store: ObservableObject {
                 self.boardGeneration += 1
                 self.busy = false
                 switch result {
-                case .success: self.error = nil; after?(); self.refresh(); if let id = self.selectedID { self.loadHistory(id) }
+                case .success: self.error = self.contentError; after?(); self.refresh(); if let id = self.selectedID { self.loadHistory(id) }
                 case .failure(let error): self.error = error.localizedDescription; self.refreshAfterError()
                 }
             }
@@ -124,12 +164,130 @@ final class Store: ObservableObject {
         }
     }
 
+    private func beginContent(_ card: Card) {
+        if card.parentID != nil, contentDrafts[card.id] == nil { contentDrafts[card.id] = ContentDraft(card) }
+    }
+
+    func editContent(_ id: Int, _ edit: (inout ContentDraft) -> Void) {
+        guard var draft = contentDrafts[id], !draft.saving, !draft.needsReview else { return }
+        edit(&draft)
+        contentDrafts[id] = draft
+    }
+
+    func discardContent(_ id: Int) {
+        guard let card = tree.card(id), let draft = contentDrafts[id], !draft.saving,
+              !draft.needsReview || draft.currentAvailable else { return }
+        contentDrafts[id] = ContentDraft(card)
+    }
+
+    func reapplyContent(_ id: Int) {
+        guard let card = tree.card(id), var draft = contentDrafts[id], draft.currentAvailable else { return }
+        draft.reapply(to: card)
+        contentDrafts[id] = draft
+    }
+
+    func saveContent(_ id: Int) {
+        guard !busy, tree.card(id)?.parentID != nil, var draft = contentDrafts[id], !draft.saving, !draft.needsReview,
+              let args = draft.updateArguments() else { return }
+        guard !ContentArguments.containsNUL(args) else {
+            draft.notice = "Content contains NUL, which cannot be passed to the CLI. Remove it before saving."
+            contentDrafts[id] = draft
+            return
+        }
+        let revision = draft.revision
+        draft.saving = true
+        draft.notice = nil
+        contentDrafts[id] = draft
+        busy = true
+        let run = runMutation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try MutationReceipt.decode(run(args), expectedID: id, after: revision) }
+            DispatchQueue.main.async {
+                self.boardGeneration += 1
+                self.busy = false
+                guard var draft = self.contentDrafts[id] else { return }
+                draft.saving = false
+                draft.needsReview = true
+                draft.currentAvailable = false
+                switch result {
+                case .success(let receipt):
+                    draft.confirmedRevision = receipt.revision
+                    draft.notice = "Write acknowledged; verifying the saved content."
+                    self.contentError = nil
+                    if self.selectedID == id { self.loadHistory(id) }
+                case .failure(let error):
+                    draft.notice = "Save failed or its outcome is unknown: \(error.localizedDescription) Inspect current board data before retrying."
+                    self.contentError = draft.notice
+                }
+                self.error = self.contentError
+                self.contentDrafts[id] = draft
+                self.refresh()
+            }
+        }
+    }
+
+    func addContent(_ draft: AddDraft) {
+        guard !busy, pendingAdd == nil, draft.canSubmit else { return }
+        let args = ContentArguments.add(parent: draft.parent, title: draft.trimmedTitle, column: draft.column,
+                                        description: draft.description, checks: draft.checks)
+        guard !ContentArguments.containsNUL(args) else {
+            draft.notice = "Content contains NUL, which cannot be passed to the CLI. Remove it before adding."
+            return
+        }
+        busy = true
+        draft.submitting = true
+        draft.notice = nil
+        let legacyTitle = draft.hasContent ? nil : draft.trimmedTitle
+        let parent = draft.parent
+        let column = draft.column
+        let run = runMutation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result {
+                try MutationReceipt.decode(run(args), expectedID: nil, after: nil,
+                                           legacyAdd: legacyTitle.map { (parent, $0, column) })
+            }
+            DispatchQueue.main.async {
+                self.boardGeneration += 1
+                self.busy = false
+                draft.submitting = false
+                switch result {
+                case .success(let receipt):
+                    draft.receipt = receipt
+                    if draft.hasContent {
+                        self.pendingAdd = draft
+                        draft.notice = "Add acknowledged as #\(receipt.id); verifying the saved content."
+                    } else {
+                        draft.completed = true
+                    }
+                    self.contentError = nil
+                case .failure(let error):
+                    draft.notice = "Add failed or its outcome is unknown: \(error.localizedDescription)"
+                    draft.needsInspection = true
+                    self.contentError = draft.notice
+                }
+                self.error = self.contentError
+                self.refresh()
+            }
+        }
+    }
+
+    func closeAdd(_ draft: AddDraft) {
+        if pendingAdd === draft { pendingAdd = nil }
+    }
+
+    func dismissError() { contentError = nil; error = nil }
+
     func update(_ card: Card, key: String, value: String) {
-        mutate(["update", String(card.id), "--revision", String(card.revision), key, value, "--actor", "Sera"])
+        mutate(["update", String(card.id), "--revision", String(card.revision), "\(key)=\(value)", "--actor", "Sera"])
     }
-    func add(parent: Int, title: String, column: String, after: @escaping () -> Void) {
-        mutate(["add", String(parent), "--title", title, "--actor", "Sera", "--column", column], after: after)
+
+    func saveTitle(_ id: Int, title: String) {
+        guard let card = tree.card(id) else { return }
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !contentEqual(value, card.title) else { return }
+        update(card, key: "--title", value: value)
     }
+
     func ask(_ id: Int, message: String) {
         guard !busy else { return }
         busy = true

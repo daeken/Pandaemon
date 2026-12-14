@@ -3,6 +3,7 @@ import SwiftUI
 struct CardDetail: View {
     @EnvironmentObject private var store: Store
     @State private var title = ""
+    @State private var lastTitle = ""
     @State private var message = ""
     @State private var tab = 0
 
@@ -18,10 +19,14 @@ struct CardDetail: View {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             TextField("Title", text: $title)
-                            Button("Save") { store.update(card, key: "--title", value: title.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                                .disabled(store.busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title == card.title)
+                            Button("Save title") { store.saveTitle(card.id, title: title) }
+                                .disabled(store.busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || contentEqual(title.trimmingCharacters(in: .whitespacesAndNewlines), card.title))
                         }
-                        Text(card.description.isEmpty ? "No description" : card.description).foregroundColor(.secondary).textSelection(.enabled)
+                        if card.parentID != nil { contentEditor(card) }
+                        if !card.jobDescription.isEmpty {
+                            Text("Job description").font(.subheadline.bold())
+                            Text(verbatim: card.jobDescription).foregroundColor(.secondary).textSelection(.enabled)
+                        }
                         Text("\(card.kind) · Column: \(card.column) · revision \(card.revision)").font(.caption).foregroundColor(.secondary)
                         Text(card.childProgressText).font(.callout).foregroundColor(.secondary)
                         FeatureProgressLabel(card: card)
@@ -70,9 +75,79 @@ struct CardDetail: View {
                     }
                 }
             }.padding(16)
-                .onAppear { title = card.title }
-                .onChange(of: card.id) { _ in title = card.title; message = ""; tab = 0 }
-                .onChange(of: card.title) { title = $0 }
+                .onAppear { title = card.title; lastTitle = card.title }
+                .onChange(of: card.id) { _ in title = card.title; lastTitle = card.title; message = ""; tab = 0 }
+                .onChange(of: card.title) { newTitle in
+                    if contentEqual(title, lastTitle) { title = newTitle }
+                    lastTitle = newTitle
+                }
+        }
+    }
+    @ViewBuilder private func contentEditor(_ card: Card) -> some View {
+        if let draft = store.contentDrafts[card.id] {
+            let description = Binding<String>(get: { store.contentDrafts[card.id]?.description ?? "" },
+                                              set: { value in store.editContent(card.id) { $0.description = value } })
+            let rows = Binding<[CheckRow]>(get: { store.contentDrafts[card.id]?.rows ?? [] },
+                                           set: { value in store.editContent(card.id) { $0.rows = value } })
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ordinary card content").font(.headline)
+                ContentFields(description: description, rows: rows).disabled(store.busy || draft.saving || draft.needsReview)
+                if let notice = draft.notice { Text(verbatim: notice).foregroundColor(.orange).textSelection(.enabled) }
+                if let error = draft.refreshError { Text(verbatim: error).foregroundColor(.orange).textSelection(.enabled) }
+                if draft.needsReview {
+                    Text("Current revision \(card.revision)").font(.subheadline.bold())
+                    Text(card.description.isEmpty ? "Current description: empty" : "Current description: \(card.description)").textSelection(.enabled)
+                    Text("Current acceptance checks (\(card.acceptanceChecks.count)):")
+                    ForEach(Array(card.acceptanceChecks.enumerated()), id: \.offset) { index, check in
+                        Text("\(index + 1). \(check.isEmpty ? "(empty check)" : check)").textSelection(.enabled)
+                    }
+                    HStack {
+                        Button("Discard draft; use current") { store.discardContent(card.id) }
+                        Button("Review and reapply draft") { store.reapplyContent(card.id) }
+                    }.disabled(store.busy || !draft.currentAvailable)
+                    Button("Refresh current card") { store.refresh() }
+                } else {
+                    HStack {
+                        Button("Save content") { store.saveContent(card.id) }
+                            .disabled(store.busy || !draft.dirty)
+                        Button("Discard content draft") { store.discardContent(card.id) }
+                            .disabled(store.busy || !draft.dirty)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Explicit rows (rather than splitting a text area) preserve blanks and duplicates.
+struct ContentFields: View {
+    @Binding var description: String
+    @Binding var rows: [CheckRow]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack { Text("Description"); Spacer(); Button("Clear description") { description = "" } }
+            TextEditor(text: $description).frame(minHeight: 85)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.3)))
+                .accessibilityLabel("Description")
+            HStack {
+                Text("Acceptance checks (\(rows.count))")
+                Spacer()
+                Button("Clear checks") { rows.removeAll() }.disabled(rows.isEmpty)
+            }
+            if rows.isEmpty { Text("No checks").foregroundColor(.secondary) }
+            ForEach($rows) { $row in
+                HStack {
+                    TextField("Empty check", text: $row.text, axis: .vertical)
+                        .accessibilityLabel("Acceptance check")
+                    Button("↑") { rows.moveCheck(row.id, by: -1) }.help("Move check up")
+                        .disabled(rows.first?.id == row.id)
+                    Button("↓") { rows.moveCheck(row.id, by: 1) }.help("Move check down")
+                        .disabled(rows.last?.id == row.id)
+                    Button("Remove") { rows.removeAll { $0.id == row.id } }
+                }
+            }
+            Button("Add check") { rows.append(CheckRow("")) }
         }
     }
 }
@@ -80,23 +155,45 @@ struct CardDetail: View {
 struct AddCard: View {
     @EnvironmentObject private var store: Store
     @Environment(\.dismiss) private var dismiss
-    let parent: Int
-    @State private var title = ""
-    @State private var column = "backlog"
+    @ObservedObject var draft: AddDraft
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Add a card").font(.title2.bold())
-            TextField("Card title", text: $title)
-            Picker("Start in", selection: $column) { Text("Backlog").tag("backlog"); Text("Ideas").tag("ideas") }
+            Group {
+                TextField("Card title", text: $draft.title)
+                Picker("Start in", selection: $draft.column) { Text("Backlog").tag("backlog"); Text("Ideas").tag("ideas") }
+                ScrollView { ContentFields(description: $draft.description, rows: $draft.rows) }.frame(maxHeight: 320)
+            }.disabled(store.busy || draft.receipt != nil)
+            if let notice = draft.notice { Text(verbatim: notice).foregroundColor(.orange).textSelection(.enabled) }
+            if draft.needsInspection || draft.receipt != nil {
+                Button("Refresh board") { store.refresh() }
+                if let error = store.error, error != draft.notice {
+                    Text(verbatim: error).foregroundColor(.orange).textSelection(.enabled)
+                }
+            }
+            if draft.needsInspection {
+                Text("Inspect the board before deciding whether to retry; the card may already exist.")
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(store.cards.filter { $0.parentID == draft.parent }) { card in
+                            Text("#\(card.id) · \(card.title) · revision \(card.revision)")
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 90)
+                if store.truncated > 0 { Text("The board omitted \(store.truncated) cards; inspect the CLI or history before retrying.").foregroundColor(.orange) }
+                Button("I inspected the board; allow another Add") { draft.needsInspection = false }
+            }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add") {
-                    let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    store.add(parent: parent, title: value, column: column) { dismiss() }
-                }.keyboardShortcut(.defaultAction).disabled(store.busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(draft.receipt == nil ? "Cancel" : "Close without verification") { dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(draft.submitting)
+                Button("Add") { store.addContent(draft) }
+                    .keyboardShortcut(.defaultAction).disabled(store.busy || !draft.canSubmit)
             }
-        }.padding(24).frame(width: 400)
+        }.padding(24).frame(width: 460).interactiveDismissDisabled()
+            .onChange(of: draft.completed) { if $0 { dismiss() } }
+            .onDisappear { store.closeAdd(draft) }
     }
 }
 

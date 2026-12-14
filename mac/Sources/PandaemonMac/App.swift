@@ -13,8 +13,8 @@ struct PandaemonApp: App {
 
 struct MainView: View {
     @EnvironmentObject private var store: Store
-    @State private var addVisible = false
     @State private var statusVisible = false
+    @State private var addDraft: AddDraft?
     private let refreshTicks: AnyPublisher<Date, Never>
 
     init(refreshTicks: AnyPublisher<Date, Never> = Timer.publish(every: 15, on: .main, in: .common).autoconnect().eraseToAnyPublisher()) {
@@ -52,7 +52,7 @@ struct MainView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { store.refresh() }
         .onReceive(refreshTicks) { _ in store.refresh() }
-        .sheet(isPresented: $addVisible) { if let id = store.currentID { AddCard(parent: id) } }
+        .sheet(item: $addDraft) { AddCard(draft: $0) }
         .sheet(isPresented: $statusVisible) { StatusView() }
     }
 
@@ -70,7 +70,7 @@ struct MainView: View {
                 if store.busy { ProgressView().controlSize(.small) }
                 Button { store.loadStatus(); statusVisible = true } label: { Label("Status", systemImage: "waveform.path.ecg") }
                 Button { store.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                Button { addVisible = true } label: { Label("Add card", systemImage: "plus") }.disabled(store.currentID == nil || store.busy)
+                Button { if let id = store.currentID { addDraft = AddDraft(parent: id) } } label: { Label("Add card", systemImage: "plus") }.disabled(store.currentID == nil || store.busy)
             }
             BoardTotalLabel()
             HStack(spacing: 5) {
@@ -134,7 +134,7 @@ struct BoardNotices: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
                 BoardDisplayText(error, selectable: true)
                 Spacer()
-                Button("Dismiss") { store.error = nil }.buttonStyle(.plain)
+                Button("Dismiss") { store.dismissError() }.buttonStyle(.plain)
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.1))
         }
         if store.truncated > 0 {

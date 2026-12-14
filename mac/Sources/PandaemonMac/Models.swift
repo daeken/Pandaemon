@@ -15,6 +15,25 @@ struct FeatureBrief: Decodable, Hashable {
     let release: Bool?
 }
 
+struct OrdinaryContent: Decodable, Hashable {
+    let description: String
+    let acceptanceChecks: [String]
+    let isComplete: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case description
+        case acceptanceChecks = "acceptance_checks"
+    }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let description = try values.decodeIfPresent(String.self, forKey: .description)
+        let checks = try values.decodeIfPresent([String].self, forKey: .acceptanceChecks)
+        isComplete = description != nil && checks != nil
+        self.description = description ?? ""
+        acceptanceChecks = checks ?? []
+    }
+}
+
 struct Card: Decodable, Identifiable, Hashable {
     let id: Int
     let parentID: Int?
@@ -28,13 +47,18 @@ struct Card: Decodable, Identifiable, Hashable {
     let reasons: [String]
     let waiting: Waiting?
     let kind: String
+    // Ordinary content is distinct from the runtime job description and feature brief.
     let description: String
+    let acceptanceChecks: [String]
+    let hasOrdinaryContent: Bool
+    let jobDescription: String
     let key: String?
     let feature: FeatureBrief?
     let verificationOutcome: String?
 
     enum CodingKeys: String, CodingKey {
         case id, title, column, pause, revision, reasons, kind, description, waiting, key, feature
+        case ordinaryContent = "ordinary_content"
         case verificationOutcome = "verification_outcome"
         case parentID = "parent_id"
         case blockedDescendants = "blocked_descendants"
@@ -67,7 +91,11 @@ struct Card: Decodable, Identifiable, Hashable {
         waiting = try values.decodeIfPresent(Waiting.self, forKey: .waiting)
         reasons = try values.decodeIfPresent([String].self, forKey: .reasons) ?? []
         kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "card"
-        description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+        let content = try values.decodeIfPresent(OrdinaryContent.self, forKey: .ordinaryContent)
+        hasOrdinaryContent = content?.isComplete == true
+        jobDescription = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+        description = content?.description ?? ""
+        acceptanceChecks = content?.acceptanceChecks ?? []
         key = try values.decodeIfPresent(String.self, forKey: .key)
         feature = try values.decodeIfPresent(FeatureBrief.self, forKey: .feature)
         verificationOutcome = try values.decodeIfPresent(String.self, forKey: .verificationOutcome)

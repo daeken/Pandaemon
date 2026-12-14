@@ -32,6 +32,9 @@ struct CLI {
         guard executablePath.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw CLIError.unavailable("Pandaemon CLI is unavailable at \(executablePath). Install it or set PANDAEMON_CLI to its absolute path.")
         }
+        guard !arguments.contains(where: { $0.utf8.contains(0) }) else {
+            throw CLIError.failed("An argument contains NUL, which cannot be passed to Pandaemon.")
+        }
         let process = Process()
         process.executableURL = executable
         process.environment = environment
