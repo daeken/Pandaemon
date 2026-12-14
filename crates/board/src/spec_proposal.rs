@@ -7,32 +7,33 @@
 
 use crate::{CardContent, Id};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecRef {
     /// Stable source identity within this project; the digest identifies a revision.
     pub source: String,
     pub digest: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRef {
     pub repository: String,
     pub commit: String,
 }
 
 /// Stable within a spec source; never derived from title or tree position.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequirementId(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     Scope,
     Leaf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fields<P> {
     pub kind: NodeKind,
     pub parent: P,
@@ -42,7 +43,7 @@ pub struct Fields<P> {
 
 pub type SpecFields = Fields<Option<RequirementId>>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecSnapshot {
     pub reference: SpecRef,
     pub requirements: Vec<(RequirementId, SpecFields)>,
@@ -50,13 +51,13 @@ pub struct SpecSnapshot {
 
 /// One accepted association. `None` means the card couldn't be found, not
 /// permission to replace it. Associations survive removal from the spec.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub card_id: Id,
     pub current: Option<BoundCard>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundCard {
     pub revision: i64,
     pub fields: Fields<Option<Id>>,
@@ -65,7 +66,7 @@ pub struct BoundCard {
 /// Associations for this project and spec source only; do not infer bindings from titles.
 pub type Bindings = BTreeMap<RequirementId, Binding>;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Coverage {
     #[default]
     Unknown,
@@ -75,14 +76,14 @@ pub enum Coverage {
     Present,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TestOutcome {
     Passed,
     Failed,
     NotRun,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceLink {
     /// Paths are relative to the pinned repo; line ranges are 1-based and inclusive.
     File {
@@ -97,13 +98,13 @@ pub enum EvidenceLink {
     Work { card_id: Id, revision: i64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub link: EvidenceLink,
     pub note: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assessment {
     pub coverage: Coverage,
     pub evidence: Vec<Evidence>,
@@ -112,7 +113,7 @@ pub struct Assessment {
 /// File/test links are interpreted against `repo`; work links refer to the
 /// caller's board. An absent assessment is unknown, not a gap. A scope's
 /// coverage is not inferred from its children.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observations {
     pub spec: SpecRef,
     pub repo: RepoRef,
@@ -120,13 +121,13 @@ pub struct Observations {
 }
 
 /// These are proposal operation types, not persisted card kinds or runtime jobs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     CreateInitialBoard,
     UpdateBoard { accepted: SpecRef },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceChange {
     Added,
     Unchanged,
@@ -134,14 +135,14 @@ pub enum SourceChange {
     Removed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Parent {
     Root,
     Requirement(RequirementId),
     UnmanagedCard(Id),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldDiff<T> {
     Keep,
     Set {
@@ -155,7 +156,7 @@ pub enum FieldDiff<T> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardDiff {
     pub kind: FieldDiff<NodeKind>,
     pub parent: FieldDiff<Parent>,
@@ -174,7 +175,7 @@ impl CardDiff {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewReason {
     RelatedWork,
     NoAcceptedRequirement,
@@ -182,7 +183,7 @@ pub enum ReviewReason {
     MissingBinding,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Create,
     Keep,
@@ -195,7 +196,7 @@ pub enum Action {
     RetainRemoved,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub id: RequirementId,
     pub change: SourceChange,
@@ -207,7 +208,7 @@ pub struct Row {
     pub action: Action,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
     pub operation: Operation,
     pub spec: SpecRef,
