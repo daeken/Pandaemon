@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+pub mod spec_cards;
 pub mod spec_proposal;
 
 pub type Id = i64;
@@ -326,6 +327,10 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(parent) = parent_id {
             get_card(&tx, parent)?;
+            ensure!(
+                !spec_cards::is_operation(&tx, parent)?,
+                "spec operation cards cannot have children"
+            );
         }
         tx.execute(
             "INSERT INTO cards(parent_id,title,column_name,pause,revision) VALUES(?1,?2,?3,?4,1)",
@@ -376,11 +381,19 @@ impl Board {
         for card in cards {
             if let SeedParent::Existing(id) = card.parent {
                 get_card(&tx, id)?;
+                ensure!(
+                    !spec_cards::is_operation(&tx, id)?,
+                    "spec operation cards cannot have children"
+                );
             }
         }
         for dependency in dependencies {
             if let SeedTarget::Existing(id) = dependency.target {
                 get_card(&tx, id)?;
+                ensure!(
+                    !spec_cards::is_operation(&tx, id)?,
+                    "spec operation cards cannot serve as work dependencies"
+                );
             }
         }
         let mut ids = Vec::with_capacity(cards.len());
@@ -576,6 +589,10 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old = get_card(&tx, id)?;
         ensure!(old.parent_id.is_some(), "projects do not have card content");
+        ensure!(
+            !spec_cards::is_operation(&tx, id)?,
+            "spec operation cards can only be changed by approval"
+        );
         ensure!(old.revision == expected_revision, "revision conflict");
         let next = expected_revision
             .checked_add(1)
@@ -659,6 +676,10 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old = get_card(&tx, id)?;
         ensure!(old.revision == expected_revision, "revision conflict");
+        ensure!(
+            !spec_cards::is_operation(&tx, id)?,
+            "spec operation cards can only be changed by approval"
+        );
         let edit = Edit {
             title: fields.title.clone().unwrap_or_else(|| old.title.clone()),
             column: fields.column.unwrap_or(old.column),
@@ -682,6 +703,10 @@ impl Board {
         );
         if let Some(p) = edit.parent_id {
             get_card(&tx, p)?;
+            ensure!(
+                !spec_cards::is_operation(&tx, p)?,
+                "spec operation cards cannot have children"
+            );
         }
         let next = expected_revision
             .checked_add(1)
@@ -722,6 +747,10 @@ impl Board {
                 (card_id, "delivery", name)
             }
         };
+        ensure!(
+            !spec_cards::is_operation(&tx, card_id)? && !spec_cards::is_operation(&tx, target)?,
+            "spec operation cards cannot have or serve as work dependencies"
+        );
         get_card(&tx, target)?;
         tx.execute(
             "INSERT INTO dependencies(card_id,target_id,kind,name) VALUES(?1,?2,?3,?4)",
@@ -1123,6 +1152,7 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
     } else {
         ensure!(actual == current, "incompatible board schema");
     }
+    spec_cards::initialize_schema(&tx)?;
     if version == 0 {
         tx.pragma_update(None, "user_version", STORAGE_SCHEMA_VERSION)?;
     }
@@ -1403,6 +1433,12 @@ fn validate_graph(conn: &Connection) -> Result<()> {
 }
 fn eligibility(conn: &Connection, id: Id, now: i64) -> Result<Eligibility> {
     let card = get_card(conn, id)?;
+    if spec_cards::is_operation(conn, id)? {
+        return Ok(Eligibility {
+            eligible: false,
+            reasons: vec!["spec operation requires explicit review".into()],
+        });
+    }
     let mut reasons = Vec::new();
     if !matches!(
         card.column,
