@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { openChromium } from './web-smoke-playwright.mjs';
 
 export async function exerciseSpec({ root, chromeBinary, launch, cli, cliOutput, fixtures, requireThat: check, setStage }) {
   const repo = join(root, 'synthetic-repo');
@@ -57,16 +57,11 @@ export async function exerciseSpec({ root, chromeBinary, launch, cli, cliOutput,
   const initial = await prepareInput('initial', firstSpec, 'initial-board', ['entries', 'legacy']);
 
   setStage('Playwright Chromium startup and authentication');
-  const browser = await chromium.launch({ executablePath: chromeBinary, timeout: 12000 });
-  try {
-    const context = await browser.newContext({ serviceWorkers: 'block' });
-    let escaped = false, prepares = 0, approvals = 0;
-    let dropPrepareReply = false, droppedStatus;
-    let pageFault = false;
-    context.on('weberror', () => { pageFault = true; });
-    await context.route('**/*', async route => {
+  let prepares = 0, approvals = 0;
+  let dropPrepareReply = false, droppedStatus;
+  const browser = await openChromium({ chromeBinary, launch, requireThat: check,
+    async onLocalRequest(route) {
       const url = new URL(route.request().url());
-      if (url.origin !== launch.origin) { escaped = true; return route.abort(); }
       if (route.request().method() === 'POST') {
         if (url.pathname === '/api/spec-operations') {
           prepares++;
@@ -80,12 +75,10 @@ export async function exerciseSpec({ root, chromeBinary, launch, cli, cliOutput,
         if (/^\/api\/spec-operations\/\d+\/approve$/.test(url.pathname)) approvals++;
       }
       return route.continue();
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(8000);
-    await page.goto(launch.origin);
-    // Deliver the fragment locally without making it a Playwright navigation URL.
-    await page.evaluate(hash => { location.hash = hash; }, launch.hash);
+    },
+  });
+  try {
+    const page = await browser.newPage();
     await page.getByRole('heading', { name: 'Disposable browser smoke', exact: true }).waitFor();
     check(await page.evaluate(() => !location.hash.includes('token=')), 'Credential fragment must be consumed');
     const dialog = page.locator('#spec-review');
@@ -213,7 +206,7 @@ export async function exerciseSpec({ root, chromeBinary, launch, cli, cliOutput,
     const conflict = await titleConflict.innerText();
     check(['Accepted baseline', 'Preserve stored entries', 'Current board', 'Board-owned title', 'Proposed', 'Preserve indexed entries']
       .every(text => conflict.includes(text)) && await approvalButton.count() === 0 &&
-      !(await read(conflictId)).operation.approval && prepares === 5 && approvals === 4 && !escaped,
+      !(await read(conflictId)).operation.approval && prepares === 5 && approvals === 4,
       'Three-way conflict must show all values, with no approval or extra requests');
     console.log('PASS identical rerun changes no requirement cards; three-way conflict is shown and approval blocked');
 
@@ -230,7 +223,8 @@ export async function exerciseSpec({ root, chromeBinary, launch, cli, cliOutput,
     const added = afterLost.cards.filter(c => !oldIds.has(c.id));
     check(droppedStatus === 201 && await button('Prepare review').isDisabled() && added.length === 1 &&
       same(afterLost.cards.filter(c => oldIds.has(c.id)), beforeLost.cards) && !(await read(added[0].id)).operation.approval &&
-      prepares === 6 && approvals === 4 && !escaped && !pageFault, 'Lost reply must leave only one pending review and prevent blind resubmit');
+      prepares === 6 && approvals === 4, 'Lost reply must leave only one pending review and prevent blind resubmit');
+    browser.checkRequests();
     console.log('PASS committed prepare with lost response leaves one pending review and disables resubmission');
   } finally {
     await browser.close();

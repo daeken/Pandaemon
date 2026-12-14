@@ -1,27 +1,44 @@
 # Mac browser smoke: `panda web`
 
-Run from the repository root on macOS with existing Google Chrome, Node.js 22+, a Rust toolchain and a populated Cargo cache. Build the three binaries from the **same combined revision** as the web UI you want to test. No npm dependencies or package downloads:
+Run from the repository root on macOS with existing Node.js 22+, a Rust toolchain and a populated Cargo cache. Build the three binaries from the **same combined revision** as the web UI you want to test. Use existing tools only; no installer, package download or browser download:
 
 ```sh
 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
   cargo build --locked --offline --bins
-bash scripts/tests/web-smoke.sh target/debug
 ```
 
-Use an existing toolchain's `bin` in `PATH` if the Rust version manager would otherwise try to download a toolchain. The smoke script takes prebuilt binaries; it does not invoke Cargo. `WEB_SMOKE_NODE` and `WEB_SMOKE_CHROME` can point to existing executables by absolute path (outside the operator's protected home directory). The Chrome default is the binary in `/Applications/Google Chrome.app`.
+Use an existing toolchain's `bin` in `PATH` if the Rust version manager would otherwise try to download a toolchain. The smoke script takes prebuilt binaries; it does not invoke Cargo. `WEB_SMOKE_NODE` can point to an existing Node executable by absolute path outside the operator's protected home directory.
 
-The wrapper starts a private supervisor and server, imports only the supplied server into their temporary release store, explicitly pauses the disposable project, and seeds nested cards. It never uses a running Pandaemon installation, starts a worker, calls a provider, or connects to a remote service. It starts Chrome with a new profile and DevTools **pipes** (no remote debugging TCP port). All child processes inherit a clean environment and a macOS sandbox that denies non-loopback IP networking; a DevTools request gate limits app traffic further to the exact disposable origin. Chrome's own nested sandbox cannot start under this wrapper, so `--no-sandbox` is used **only inside** the inherited macOS policy. The policy denies reading the operator's home and limits writes to the private run directory and the macOS per-user temp area needed by Chrome's local profile singleton. Do not run the Node driver directly or use it with untrusted executables. Runs clean up their processes and disposable data on exit; stdout contains only sanitized milestone or failure descriptions, not credentials, browser links, or raw browser/server output.
+Each invocation starts a private supervisor and server, imports only the supplied server into its temporary release store, explicitly pauses the disposable project, and seeds nested cards. It never uses a running Pandaemon installation, starts a worker, calls a provider, or connects to a remote service. All child processes inherit a clean environment and a macOS sandbox that denies non-loopback IP networking and reads of the operator's home. Writes are limited to the private run directory and the macOS per-user temp area needed by Chrome's local profile singleton (plus a narrowly scoped intake scratch exception for `--spec`). The browser runs without its own nested Chromium sandbox **only inside** that inherited macOS policy. Do not run the Node driver directly or use it with untrusted executables. Runs clean up their processes and disposable data on exit and report sanitized milestones or failures, not credentials, browser links, or raw browser/server output.
 
-The driver first checks the unauthenticated stylesheet over bounded HTTP, then loads that same harmless resource in Chrome before enabling request interception and opening the authenticated board. These stages distinguish bridge-readiness failures from Chrome startup failures. There are no automatic browser retries. On the verification host (arm64 macOS 27.0.1, Chrome 158, Node 22), the full authenticated workflow passed against `fb954a4`, but repeat cold starts sometimes stalled before the authenticated workflow with a healthy HTTP bridge. The same symptom reproduced on a separate loopback fixture without Pandaemon, even with CDP interception disabled. A browser preflight timeout is a failed run, not a pass or a board regression verdict.
+## Ordinary board authoring in Playwright
+
+Use the same existing Playwright installation and Chromium headless shell as spec review:
+
+```sh
+bash scripts/tests/web-smoke.sh target/debug --ordinary \
+  /absolute/path/to/node_modules \
+  /absolute/path/to/chrome-headless-shell
+```
+
+Point to one specific executable and a modules directory containing `playwright` and `playwright-core`. The wrapper copies those packages and the executable's directory into the private run before entering the sandbox. After the driver's bounded unauthenticated stylesheet check, both Playwright modes use a fresh Chromium context, block service workers and gate browser requests to the exact disposable bridge origin. Authentication delivers the fragment locally, not as a Playwright navigation URL. For repeatability, invoke the command twice; each invocation has a separate temporary home, board and browser profile. No automatic browser retries.
 
 A passing run proves:
 
-- Real pointer/text input through Chrome exercises project/column and nested board navigation, details, and history. The canonical card link contains only project/card identifiers; loading a new document on reload retains the selection and authentication.
+- Real browser clicks and text input use role/name selectors for controls and stable IDs for card routes. Project, column and nested navigation, detail, and visible revision history are checked. Canonical card links contain only project/card IDs; reloading a nested detail retains the selection and authentication.
 - Browser add/edit persist exact title, multiline description, and ordered checks. An inert markup-shaped fixture stays literal and never appears as a DOM element. CLI board/history verify the same fields and revisions independently.
 - A CLI update against an open browser draft causes a real HTTP 409, not an overwrite. The draft remains editable after explicit review/rebase; saving changes only the intended field. The CLI verifies exact content and attribution including the competing write.
 - No Actor is supplied on fresh authentication in an independent tab. The last successful author survives reload in the same tab, unsaved author edits do not replace it, and changing the field results in the new CLI attribution.
 
 This is a disposable workflow smoke test, not a complete browser compatibility, accessibility, or security audit.
+
+Verification: two independent `--ordinary` invocations passed against binaries built from `efef43d` (arm64 macOS 27.0.1, Node 22.23.4, Playwright 1.66.0-alpha-2026-12-10 and Chromium headless shell build 1255). The `--spec` regression passed with the shared harness as well.
+
+## Google Chrome / CDP diagnostics
+
+The original invocation, `bash scripts/tests/web-smoke.sh target/debug`, still runs the ordinary board workflow using the installed Google Chrome and DevTools **pipes** (no remote debugging TCP port). `WEB_SMOKE_CHROME` can select a different existing binary outside the protected home; the default is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. After bounded HTTP readiness, Chrome separately loads the unauthenticated stylesheet before enabling the DevTools request gate and authenticating. This distinguishes bridge readiness from browser startup.
+
+The full Chrome workflow previously passed on `fb954a4` but cold starts also stalled on a separate loopback fixture without Pandaemon. The diagnostic invocation against `efef43d` timed out at the Chrome stylesheet preflight with a healthy HTTP bridge (one request, zero responses). That invocation failed before board checks; it is not evidence of a board regression.
 
 ## Spec intake and approval in Playwright
 
@@ -33,7 +50,7 @@ bash scripts/tests/web-smoke.sh target/debug --spec \
   /absolute/path/to/chromium_headless_shell-*/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
-Substitute the path to one specific executable. The modules directory must contain `playwright` and `playwright-core`. The wrapper copies only those tooling packages and the shell's executable directory to the private run; it does not install or download anything. This mode uses the same disposable supervisor, loopback bridge and inherited OS sandbox. Playwright additionally restricts requests to the exact bridge origin. The platform's intake reader creates its own mode-0700 scratch directory in `/tmp`, so the spec mode allows writes under that temporary filename pattern as well as under the normal run paths.
+This mode uses the same tool prerequisites, disposable supervisor, loopback bridge and browser gate as `--ordinary`. The platform's intake reader creates its own mode-0700 scratch directory in `/tmp`, so only the spec mode allows writes under that temporary filename pattern as well as under the normal run paths.
 
 The smoke test builds a synthetic packed repository with no remote, changes its working tree after each pin, runs the real `panda spec-intake outline` and `prepare`, and imports the unmodified preparation output through the browser file chooser. It checks wrong-project and wrong-kind rejection without a request, nested rows and unverified evidence before approval, independent CLI readback, stale bound-card revision (HTTP 409 with no changes), a fresh incremental approval with preserved local edits and removed work, an identical rerun with no requirement-card writes, and a visible three-way conflict with no approval button. It also intentionally drops one genuine successful prepare reply: CLI readback finds one pending review, while the browser disables resubmission until the operator checks the board.
 

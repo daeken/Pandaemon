@@ -100,6 +100,8 @@ const actorField = 'dialog input[name="actor"]';
 const descriptionField = 'dialog textarea[name="description"]';
 const checkField = n => `dialog textarea[name="check-${n}"]`;
 const submit = 'dialog button[type="submit"]';
+const fieldNames = new Map([[titleField, 'Title'], [actorField, /^Actor\b/], [descriptionField, /^Description\b/],
+  [checkField(1), 'Check 1'], [checkField(2), 'Check 2']]);
 const detailTitle = '#detail-title';
 const tile = id => `a[data-card="${id}"]`;
 const probe = '<b data-web-smoke-probe>literal & "quoted"</b>';
@@ -129,29 +131,66 @@ async function warmTab(origin) {
   return target;
 }
 
-async function exercise(launch, { child, nested }) {
-  chrome = new Chrome(chromeBinary, join(root, 'profile'));
-  const version = (await chrome.send('Browser.getVersion')).product;
-  requireThat(/^Chrome\/[0-9.]+$/.test(version), 'Unexpected browser product');
+async function openCdpTab(launch) {
   const tab = await warmTab(launch.origin);
-  const waitText = (selector, value, label) => until(label, () => tab.evaluate((s, v) => document.querySelector(s)?.textContent === v, selector, value));
+  await tab.navigate(launch.href);
+  return { ...tab, click: (selector, name, _role, cdpText = name) => tab.click(selector, cdpText) };
+}
+
+async function exerciseChromium(launch, fixtures) {
+  const { openChromium } = await import('./web-smoke-playwright.mjs');
+  const browser = await openChromium({ chromeBinary, launch, requireThat });
+  try {
+    async function openTab() {
+      const page = await browser.newPage();
+      const statuses = [];
+      page.on('response', response => {
+        const url = new URL(response.url());
+        if (url.origin === launch.origin && /^\/api\/cards\/\d+$/.test(url.pathname) && response.request().method() === 'PATCH') {
+          statuses.push(response.status());
+        }
+      });
+      return {
+        statuses,
+        evaluate: (fn, arg) => page.evaluate(fn, arg),
+        click: (selector, name, role) => (role
+          ? page.getByRole(role, { name, exact: true }).and(page.locator(selector))
+          : page.locator(selector).filter({ hasText: name })).click(),
+        fill: (selector, value) => page.getByRole('dialog').getByRole('textbox', { name: fieldNames.get(selector), exact: true }).fill(value),
+        reload: () => page.reload(),
+        checkRequests: browser.checkRequests,
+      };
+    }
+    await exercise(launch, fixtures, openTab, 'Playwright Chromium');
+    stage = 'Playwright Chromium cleanup';
+  } finally {
+    await browser.close();
+  }
+}
+
+async function exercise(launch, { child, nested }, openTab, version) {
+  const tab = await openTab();
+  const waitText = (selector, value, label) => until(label, () => tab.evaluate(([s, v]) => document.querySelector(s)?.textContent === v, [selector, value]));
   const visible = selector => tab.evaluate(s => Boolean(document.querySelector(s)?.getClientRects().length), selector);
-  const action = (scope, text, tag = 'button') => tab.click(`${scope} ${tag}`, text);
-  const actorMatches = (target, value) => target.evaluate((selector, expected) => {
+  const action = (scope, text, role = 'button') => tab.click(`${scope} ${role === 'link' ? 'a' : 'button'}`, text, role);
+  const save = name => tab.click(submit, name, 'button');
+  const link = (selector, name) => tab.click(selector, name, 'link');
+  const href = selector => tab.evaluate(s => document.querySelector(s)?.href, selector);
+  const actorMatches = (target, value) => target.evaluate(([selector, expected]) => {
     const input = document.querySelector(selector);
     return input?.value === expected && !input.matches(':disabled') && !input.readOnly;
-  }, actorField, value);
+  }, [actorField, value]);
   const cardState = async id => (await cli('history', id)).card;
   const matchesFields = (row, fields) => row.title === fields.title && row.ordinary_content?.description === fields.description && sameList(row.ordinary_content?.acceptance_checks, fields.checks);
   async function checkDetail(fields) {
     await waitText(detailTitle, fields.title, 'card detail title');
-    const matches = await tab.evaluate((title, description, checks) => {
+    const matches = await tab.evaluate(({ title, description, checks }) => {
       const panel = document.querySelector('.inspector');
       const actual = [...panel.querySelectorAll('.acceptance > li')].map(node => node.textContent);
       return panel.querySelector('#detail-title').textContent === title &&
         [...panel.children].some(node => node.matches('p.prose') && node.textContent === description) &&
         JSON.stringify(actual) === JSON.stringify(checks) && !document.querySelector('[data-web-smoke-probe]');
-    }, fields.title, fields.description, fields.checks);
+    }, fields);
     requireThat(matches, 'Card text was changed, rendered as markup, or checks were not ordered');
   }
   const safeLocation = async (target = tab) => {
@@ -161,18 +200,26 @@ async function exercise(launch, { child, nested }) {
   };
 
   stage = 'project, column, nested navigation';
-  await tab.navigate(launch.href);
   await waitText('#view h1', project, 'initial board');
   await safeLocation();
-  await tab.click('#projects a[href="#project=all"]');
+  await link('#projects a[href="#project=all"]', 'Top level');
   await waitText('#view h1', 'Top level', 'top level');
-  await tab.click('#projects a[href="#project=1"]');
+  await link('#projects a[href="#project=1"]', project);
   await waitText('#view h1', project, 'project selection');
   requireThat(await visible(`.lane-ideas ${tile(child.id)}`) && await visible('.lane-backlog'), 'Ideas and Backlog columns did not render');
-  await tab.click(`a.child-link[href="#project=${child.id}"]`);
+  const childLink = `a.child-link[href="#project=${child.id}"]`;
+  requireThat(await href(childLink) === `${launch.origin}/#project=${child.id}`, 'Child board link does not encode the stable project ID');
+  await tab.click(childLink, 'Open child board for Seed idea', 'link', 'Open child board →');
   await waitText('#view h1', 'Seed idea', 'nested board');
   requireThat(await visible(`.lane-backlog ${tile(nested.id)}`), 'Nested card is missing from its parent Backlog');
-  await tab.click('.crumbs a[href="#project=1"]');
+  const nestedLink = `${launch.origin}/#project=${child.id}&card=${nested.id}`;
+  requireThat(await href(tile(nested.id)) === nestedLink, 'Nested link does not encode its project and card IDs');
+  await link(tile(nested.id), 'Nested fixture');
+  await waitText(detailTitle, 'Nested fixture', 'nested card detail');
+  await tab.reload();
+  await waitText(detailTitle, 'Nested fixture', 'nested card detail after reload');
+  requireThat(await tab.evaluate(url => location.href === url, nestedLink), 'Reload changed the nested card link');
+  await link('.crumbs a[href="#project=1"]', project);
   await waitText('#view h1', project, 'project breadcrumb');
   console.log(`PASS ${version}: project/column/nested navigation`);
 
@@ -186,18 +233,18 @@ async function exercise(launch, { child, nested }) {
   await tab.fill(checkField(1), added.checks[0]);
   await action('#editor .checks', 'Add check');
   await tab.fill(checkField(2), added.checks[1]);
-  await tab.click(submit);
+  await save('Create request');
   await checkDetail(added);
   const row = (await cli('board')).cards.find(card => card.title === added.title);
   requireThat(row?.parent_id === 1 && row.column === 'Backlog' && matchesFields(row, added), 'CLI board did not return the browser-created card');
   console.log('PASS browser add: title, multiline description, ordered checks, literal text and CLI board');
 
   stage = 'stable card link and full reload';
-  await action('.inspector-top', 'Close details', 'a');
+  await action('.inspector-top', 'Close details', 'link');
   await until('closed details', async () => !await visible(detailTitle));
-  const stableLink = await tab.evaluate(s => document.querySelector(s)?.href, tile(row.id));
+  const stableLink = await href(tile(row.id));
   requireThat(stableLink === `${launch.origin}/#project=1&card=${row.id}`, 'Card link does not encode stable project and card IDs only');
-  await tab.click(`.lane-backlog ${tile(row.id)}`);
+  await link(`.lane-backlog ${tile(row.id)}`, added.title);
   await checkDetail(added);
   // An unsaved Actor edit must not replace the successfully submitted default.
   await action('.detail-toolbar .board-tools', 'Edit request');
@@ -205,6 +252,10 @@ async function exercise(launch, { child, nested }) {
   await tab.reload();
   await checkDetail(added);
   await until('loaded browser history', () => tab.evaluate(() => document.querySelector('.history button')?.textContent === 'Refresh history'));
+  await tab.click('.history summary', 'Revisions (1)');
+  await until('browser revision attribution', () => tab.evaluate(expected =>
+    [...document.querySelectorAll('.history details[open] .history-title')].some(node => node.textContent === expected),
+    `Revision ${row.revision} · ${added.title} · ${actor} · Backlog`));
   await safeLocation();
   console.log('PASS stable card link, full reload and browser history');
 
@@ -215,8 +266,8 @@ async function exercise(launch, { child, nested }) {
   await tab.fill(actorField, editedActor);
   await tab.fill(descriptionField, edited.description);
   await tab.fill(checkField(1), edited.checks[1]);
-  await tab.click('dialog button[aria-label="Move check 1 down"]');
-  await tab.click(submit);
+  await tab.click('dialog button[aria-label="Move check 1 down"]', 'Move check 1 down', 'button', '↓');
+  await save('Save changes');
   await checkDetail(edited);
   const afterEdit = await cardState(row.id);
   requireThat(afterEdit.revision === row.revision + 1 && matchesFields(afterEdit, edited), 'CLI history did not return the revision and content saved by browser edit');
@@ -231,22 +282,22 @@ async function exercise(launch, { child, nested }) {
     '--description', winner.description, '--actor', competingActor);
   requireThat(concurrent.revision === afterEdit.revision + 1, 'CLI competing update failed');
   const responseCount = tab.statuses.length;
-  await tab.click(submit);
+  await save('Save changes');
   await until('visible stale revision warning', () => tab.evaluate(() =>
     document.querySelector('dialog[open] .editor-message')?.textContent.startsWith('Revision conflict:') &&
     document.querySelector('dialog button[type="submit"]')?.disabled));
   requireThat(tab.statuses.slice(responseCount).includes(409), 'Conflict was not returned as HTTP 409');
-  requireThat(await tab.evaluate((s, draft) => document.querySelector(s).value === draft, titleField, staleDraft), 'Stale draft was lost');
+  requireThat(await tab.evaluate(([s, draft]) => document.querySelector(s).value === draft, [titleField, staleDraft]), 'Stale draft was lost');
   const afterConflict = await cardState(row.id);
   requireThat(afterConflict.revision === concurrent.revision && matchesFields(afterConflict, { ...winner, checks: edited.checks }), 'Stale browser edit changed the CLI winner');
   await action('dialog .conflict', 'Load latest revision');
-  await until('competing revision review', () => tab.evaluate((rev, title, description) => {
+  await until('competing revision review', () => tab.evaluate(([rev, title, description]) => {
     const review = document.querySelector('.revision-review');
     return review?.querySelector('h3')?.textContent === `Current revision ${rev}` && review.textContent.includes(title) && review.textContent.includes(description);
-  }, concurrent.revision, winner.title, winner.description));
+  }, [concurrent.revision, winner.title, winner.description]));
   // The second conflict button appears only after loading the current revision.
   await action('dialog .conflict', 'Keep my changes on this revision');
-  await tab.click(submit);
+  await save('Save changes');
   const recovered = { title: staleDraft, description: winner.description, checks: edited.checks };
   await checkDetail(recovered);
   const history = await cli('history', row.id);
@@ -261,11 +312,11 @@ async function exercise(launch, { child, nested }) {
 
   // No opener: same browser profile, same origin, independent authenticated tab.
   // This catches storage shared across tabs, not merely cross-port isolation.
-  const fresh = await warmTab(launch.origin);
   stage = 'fresh authentication Actor isolation';
-  await fresh.navigate(launch.href);
+  const fresh = await openTab();
+  stage = 'fresh authentication Actor isolation';
   await until('separately authenticated board', () => fresh.evaluate(title => document.querySelector('#view h1')?.textContent === title, project));
-  await fresh.click('.board-header .board-tools button', 'New request');
+  await fresh.click('.board-header .board-tools button', 'New request', 'button');
   requireThat(await actorMatches(fresh, ''), 'Previously submitted Actor leaked into a separately authenticated tab');
   await safeLocation(fresh);
   fresh.checkRequests();
@@ -284,9 +335,15 @@ try {
     const { exerciseSpec } = await import('./web-smoke-spec.mjs');
     await exerciseSpec({ root, chromeBinary, launch, cli, cliOutput, fixtures, requireThat,
       setStage: value => { stage = value; requireThat(!interrupted, 'Interrupted'); } });
+  } else if (mode === 'ordinary') {
+    stage = 'Playwright Chromium ordinary startup and authentication';
+    await exerciseChromium(launch, fixtures);
   } else {
     stage = 'Chrome pipe startup';
-    await exercise(launch, fixtures);
+    chrome = new Chrome(chromeBinary, join(root, 'profile'));
+    const version = (await chrome.send('Browser.getVersion')).product;
+    requireThat(/^Chrome\/[0-9.]+$/.test(version), 'Unexpected browser product');
+    await exercise(launch, fixtures, () => openCdpTab(launch), version);
   }
   stage = 'cleanup';
 } catch (error) {

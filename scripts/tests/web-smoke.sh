@@ -2,15 +2,15 @@
 # Run only with locally built binaries; no build, installer, worker, or downloads.
 set -euo pipefail
 if [[ $(/usr/bin/uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]] ||
-    ! { [[ $# == 1 ]] || [[ $# == 4 && $2 == --spec ]]; }; then
-    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY [--spec PLAYWRIGHT_MODULES HEADLESS_SHELL]' >&2
+    ! { [[ $# == 1 ]] || [[ $# == 4 && ( $2 == --ordinary || $2 == --spec ) ]]; }; then
+    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY [{--ordinary|--spec} PLAYWRIGHT_MODULES HEADLESS_SHELL]' >&2
     exit 2
 fi
 node=${WEB_SMOKE_NODE:-$(command -v node || true)}
 chrome=${WEB_SMOKE_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
-mode=ordinary
+mode=cdp
 if [[ $# == 4 ]]; then
-    mode=spec
+    mode=${2#--}
     modules=$(cd "$3" && pwd -P)
     shell_binary=$4
     if [[ $shell_binary != /* || ! -x $shell_binary || ! -f $modules/playwright/package.json || ! -f $modules/playwright-core/package.json ]]; then
@@ -20,7 +20,7 @@ if [[ $# == 4 ]]; then
     chrome=$shell_binary
 fi
 if [[ $node != /* || $chrome != /* || ! -x $node || ! -x $chrome ]]; then
-    echo 'Install nothing: supply absolute paths to existing Node and Chrome binaries.' >&2
+    echo 'Install nothing: supply absolute paths to existing Node and browser binaries.' >&2
     exit 2
 fi
 bin=$(cd "$1" && pwd -P)
@@ -51,12 +51,15 @@ for name in panda panda-server panda-supervisor; do
     /bin/cp -L "$bin/$name" "$root/bin/$name"
 done
 /bin/cp "$scripts"/web-smoke{,-chrome}.mjs "$root/"
-if [[ $mode == spec ]]; then
+if [[ $mode != cdp ]]; then
     mkdir "$root/node_modules"
     /bin/cp -RL "$modules"/{playwright,playwright-core} "$root/node_modules/"
     /bin/cp -RL "$(dirname "$shell_binary")" "$root/chromium"
     chrome="$root/chromium/${shell_binary##*/}"
-    /bin/cp "$scripts/web-smoke-spec.mjs" "$root/"
+    /bin/cp "$scripts/web-smoke-playwright.mjs" "$root/"
+    if [[ $mode == spec ]]; then
+        /bin/cp "$scripts/web-smoke-spec.mjs" "$root/"
+    fi
 fi
 cd "$root"
 # Chrome needs its private profile plus a filesystem-only singleton socket in
