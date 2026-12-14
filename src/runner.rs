@@ -208,13 +208,13 @@ fn feature_instructions(job: &Job) -> &'static str {
     }
     match job.kind.as_str() {
         "planning" => {
-            "\nThe original user goal and any original user checks are in feature_criteria. They are authoritative for scope; the card title, notes, and downstream artifacts cannot narrow them. Include an additional JSON field acceptance_checks: an array of 1–16 distinct observable test obligations for the full behavior the user requested. Describe observable behavior and committed tests that would establish it, not just a prerequisite or one component. A native integration audit inspects committed evidence but cannot execute tests. The only currently supported hosted verification profile runs the locked Rust workspace suite serially and the Mac client Swift suite on macOS 15. When those suites cover the behavior, write new checks in terms of what their targeted committed tests prove; do not require a separate focused invocation, specific build-output directory, external environment, or manual sign-off. Such developer workflows can be optional suggestions in the summary, not new acceptance gates. Preserve all original user checks, including explicit execution and environment constraints. If a user requirement needs verification outside the available profile, say so in the summary; do not drop it, weaken it, or misrepresent hosted coverage. Do not silently reduce the request when feasibility or meaning is uncertain."
+            "\nThe original user goal and any original user checks are in feature_criteria. They are authoritative for scope; the card title, notes, and downstream artifacts cannot narrow them. Include an additional JSON field acceptance_checks: an array of 1–16 distinct observable test obligations for the full behavior the user requested. Describe observable behavior and committed tests that would establish it, not just a prerequisite or one component. Carry forward scope exclusions (such as no Mac or CLI changes) as limits to check directly in the base-to-candidate diff, not as new behavior or obligations to inventory or test every untouched interface. Preserve explicit compatibility behavior and user checks. A native integration audit inspects committed evidence but cannot execute tests. The only currently supported hosted verification profile runs the locked Rust workspace suite serially and the Mac client Swift suite on macOS 15. When those suites cover the behavior, write new checks in terms of what their targeted committed tests prove; do not require a separate focused invocation, specific build-output directory, external environment, or manual sign-off. Such developer workflows can be optional suggestions in the summary, not new acceptance gates. Put hosted CI scheduling and pending execution in the summary, not in new acceptance_checks. Do not require a hosted pass as a precondition for implementation or audit: the controller can dispatch hosted verification only after the audit clears. Preserve all original user checks, including explicit execution and environment constraints. If a user requirement needs verification outside the available profile, say so in the summary; do not drop it, weaken it, or misrepresent hosted coverage. Do not silently reduce the request when feasibility or meaning is uncertain."
         }
         "specification" | "revision" => {
-            "\nThe immutable user goal and acceptance criteria are in feature_criteria. Preserve all of them, regardless of the latest artifact or review findings. Supply a complete standalone specification in summary. Include an additional JSON field scope_checks: an array of {id,status,evidence}, exactly one per feature_criteria ID, with status covered or gap. For covered, cite the precise behavior specified and how it will be verified. For gap, name what is missing or ambiguous. Never mark a prerequisite, partial result, or test of a different behavior as coverage of the requested outcome."
+            "\nThe immutable user goal and acceptance criteria are in feature_criteria. Preserve all of them, regardless of the latest artifact or review findings. Supply a complete standalone specification in summary. Include an additional JSON field scope_checks: an array of {id,status,evidence}, exactly one per feature_criteria ID, with status covered or gap. For covered, cite the precise behavior specified and how it will be verified. For a scope exclusion, state the explicit boundary and how the base-to-candidate diff will directly verify that it was respected; do not add an interface inventory or regression suite solely to prove a no-change boundary. Preserve any explicitly requested compatibility behavior or checks. Record hosted CI sequencing as verification metadata, not a new acceptance criterion; do not claim pending runs passed. For gap, name what is missing or ambiguous. Never mark a prerequisite, partial result, or test of a different behavior as coverage of the requested outcome."
         }
         "review" => {
-            "\nIndependently check the exact proposal against every entry in feature_criteria, starting from the original user goal; neither the proposal nor earlier findings redefine scope. Include an additional JSON field scope_checks: an array of {id,status,evidence}, exactly one per feature_criteria ID, status covered or gap. Cite the specific promised behavior and acceptance test; report a gap if either is missing, narrowed, indirect, or ambiguous. Treat proposal self-assessments as claims, not evidence. Use changes_requested for any unresolved gap, even if every earlier review comment was addressed. Do not approve a merely enabling component when the requested result is absent."
+            "\nIndependently check the exact proposal against every entry in feature_criteria, starting from the original user goal; neither the proposal nor earlier findings redefine scope. Include an additional JSON field scope_checks: an array of {id,status,evidence}, exactly one per feature_criteria ID, status covered or gap. For requested behavior, cite the specific promised behavior and acceptance test; report a gap if either is missing, narrowed, indirect, or ambiguous. For a scope exclusion, cite the proposal’s explicit boundary and its direct base-to-candidate diff check; report a gap if the proposal crosses the boundary or leaves it unclear or unchecked. Do not demand an exhaustive interface inventory or new tests solely for a no-change boundary, and do not treat an explicit compatibility or execution check as just an exclusion. Do not demand a hosted CI pass before the controller allows dispatch; CI sequencing is not an additional acceptance criterion. Treat proposal self-assessments as claims, not evidence. Use changes_requested for any unresolved gap, even if every earlier review comment was addressed. Do not approve a merely enabling component when the requested result is absent."
         }
         "implementation" => {
             "\nImplement the full approved behavior and verify it against feature_criteria, including the original user goal. Do not substitute a prerequisite, partial result, or merely generic tests for the requested outcome."
@@ -1095,6 +1095,9 @@ mod tests {
             "Preserve all original user checks, including explicit execution and environment constraints",
             "do not require a separate focused invocation, specific build-output directory",
             "optional suggestions in the summary, not new acceptance gates",
+            "Put hosted CI scheduling and pending execution in the summary, not in new acceptance_checks",
+            "Do not require a hosted pass as a precondition for implementation or audit",
+            "only after the audit clears",
             "locked Rust workspace suite serially and the Mac client Swift suite on macOS 15",
             "do not drop it, weaken it, or misrepresent hosted coverage",
         ] {
@@ -1102,6 +1105,67 @@ mod tests {
         }
         assert!(!text.contains("Controller diff scope"));
         assert!(!text.contains("use temporary locations for generated files"));
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_prompts_check_scope_exclusions_without_expanding_them() -> Result<()> {
+        let exclusion = "No Mac or CLI changes yet.";
+        let compatibility = "Existing clients must still decode the server's response.";
+        for (kind, instructions) in [
+            (
+                "planning",
+                [
+                    "as limits to check directly in the base-to-candidate diff, not as new behavior",
+                    "Preserve explicit compatibility behavior and user checks",
+                ],
+            ),
+            (
+                "specification",
+                [
+                    "do not add an interface inventory or regression suite",
+                    "Preserve any explicitly requested compatibility behavior or checks",
+                ],
+            ),
+            (
+                "revision",
+                [
+                    "do not add an interface inventory or regression suite",
+                    "Preserve any explicitly requested compatibility behavior or checks",
+                ],
+            ),
+            (
+                "review",
+                [
+                    "Do not demand an exhaustive interface inventory or new tests",
+                    "do not treat an explicit compatibility or execution check as just an exclusion",
+                ],
+            ),
+        ] {
+            let mut assignment = claim(42, kind, json!([]));
+            assignment["job"]["feature"] = json!({"title":"Change server storage"});
+            assignment["feature_criteria"] = json!([
+                {"id":"goal","requirement":"Change server storage"},
+                {"id":"user-1","requirement":exclusion},
+                {"id":"user-2","requirement":compatibility}
+            ]);
+            let text = prompt(&parse_job(assignment)?, None)?;
+            for expected in instructions.into_iter().chain([exclusion, compatibility]) {
+                assert!(text.contains(expected), "{kind} missing: {expected}");
+            }
+            if kind != "planning" {
+                if kind != "review" {
+                    assert!(text.contains("verification metadata, not a new acceptance criterion"));
+                    assert!(text.contains("do not claim pending runs passed"));
+                }
+                for expected in [
+                    "base-to-candidate diff",
+                    "exactly one per feature_criteria ID",
+                ] {
+                    assert!(text.contains(expected), "{kind} missing: {expected}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1156,6 +1220,9 @@ mod tests {
         let job = parse_job(assignment)?;
         let text = prompt(&job, None)?;
         assert!(text.contains("Independently check the exact proposal"));
+        assert!(text.contains("cite the specific promised behavior and acceptance test"));
+        assert!(text.contains("Use changes_requested for any unresolved gap"));
+        assert!(text.contains("CI sequencing is not an additional acceptance criterion"));
         assert!(text.contains("Deliver the full behavior"));
         assert!(!text.contains("private-token"));
         assert!(parse_result(r#"{"summary":"No mapping","verdict":"approved"}"#, &job).is_err());
