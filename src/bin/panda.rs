@@ -141,6 +141,8 @@ enum Action {
     /// Prepare, inspect, or explicitly approve a spec operation on the local board.
     #[command(subcommand)]
     Spec(spec_cli::SpecAction),
+    /// Outline a pinned Markdown spec or prepare reviewed input offline.
+    SpecIntake(pandaemon::spec_intake::SpecIntakeArgs),
     /// Show a card's history.
     History { id: i64 },
     /// Start or continue a card discussion.
@@ -521,6 +523,9 @@ fn main() -> Result<()> {
     {
         bail!("nested sessions may only use tools and call");
     }
+    if let Action::SpecIntake(args) = cli.command {
+        return args.run();
+    }
     let home = releases::open_home(
         std::env::var_os("PANDA_SOCKET")
             .map(PathBuf::from)
@@ -665,6 +670,7 @@ fn main() -> Result<()> {
             }
         }
         Action::Spec(action) => return spec_cli::run(&home, action),
+        Action::SpecIntake(_) => unreachable!("offline intake returns before opening home"),
         Action::History { id } => local::board(&home, Request::History { id })?,
         Action::Ask { id, message } => local::board(&home, Request::Ask { id, message })?,
         Action::Bootstrap => local::board(&home, Request::Bootstrap)?,
