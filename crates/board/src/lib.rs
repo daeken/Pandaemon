@@ -80,6 +80,47 @@ pub struct Card {
     pub pause: Pause,
     pub revision: i64,
 }
+
+/// Board-owned ordinary card content. Missing content rows read as these empty defaults.
+/// This is separate from runtime feature briefs and is not part of card history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardContent {
+    pub description: String,
+    pub acceptance_checks: Vec<String>,
+}
+
+/// An independent update to a content field. Omission (`Default`) keeps the field;
+/// on creation both Keep and Clear select the empty default.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContentUpdate<T> {
+    #[default]
+    Keep,
+    Set(T),
+    Clear,
+}
+
+/// Independent field updates for card creation or revision-checked editing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContentPatch {
+    pub description: ContentUpdate<String>,
+    pub acceptance_checks: ContentUpdate<Vec<String>>,
+}
+
+impl ContentPatch {
+    fn apply(&self, content: &mut CardContent) {
+        match &self.description {
+            ContentUpdate::Keep => {}
+            ContentUpdate::Set(value) => content.description = value.clone(),
+            ContentUpdate::Clear => content.description.clear(),
+        }
+        match &self.acceptance_checks {
+            ContentUpdate::Keep => {}
+            ContentUpdate::Set(value) => content.acceptance_checks = value.clone(),
+            ContentUpdate::Clear => content.acceptance_checks.clear(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attribution {
     pub actor: String,
@@ -208,7 +249,14 @@ impl Board {
         Ok(())
     }
     pub fn create_project(&mut self, title: &str, attribution: &Attribution) -> Result<Card> {
-        self.create(None, title, Column::Backlog, Pause::Normal, attribution)
+        self.create(
+            None,
+            title,
+            Column::Backlog,
+            Pause::Normal,
+            &ContentPatch::default(),
+            attribution,
+        )
     }
     pub fn create_card(
         &mut self,
@@ -217,11 +265,37 @@ impl Board {
         column: Column,
         attribution: &Attribution,
     ) -> Result<Card> {
+        self.create_card_with_content(
+            parent_id,
+            title,
+            column,
+            &ContentPatch::default(),
+            attribution,
+        )
+    }
+    /// Atomically create an ordinary card, initial content and revision 1.
+    /// On creation Keep and Clear mean an empty description or empty checks.
+    /// Set stores values exactly, including whitespace, duplicates and order.
+    pub fn create_card_with_content(
+        &mut self,
+        parent_id: Id,
+        title: &str,
+        column: Column,
+        patch: &ContentPatch,
+        attribution: &Attribution,
+    ) -> Result<Card> {
         ensure!(
             !matches!(column, Column::Done | Column::InProgress),
             "new card cannot already be running or done"
         );
-        self.create(Some(parent_id), title, column, Pause::Inherit, attribution)
+        self.create(
+            Some(parent_id),
+            title,
+            column,
+            Pause::Inherit,
+            patch,
+            attribution,
+        )
     }
     fn create(
         &mut self,
@@ -229,6 +303,7 @@ impl Board {
         title: &str,
         column: Column,
         pause: Pause,
+        patch: &ContentPatch,
         a: &Attribution,
     ) -> Result<Card> {
         ensure!(
@@ -247,6 +322,11 @@ impl Board {
         )?;
         let card = get_card(&tx, tx.last_insert_rowid())?;
         validate_graph(&tx)?;
+        let mut content = CardContent::default();
+        patch.apply(&mut content);
+        if content != CardContent::default() {
+            write_content(&tx, card.id, &content)?;
+        }
         save_revision(&tx, &card, a)?;
         tx.commit()?;
         Ok(card)
@@ -418,6 +498,67 @@ impl Board {
     }
     pub fn get_card(&self, id: Id) -> Result<Card> {
         get_card(&self.conn, id)
+    }
+    /// Read card and content from one SQLite statement/snapshot. A missing row
+    /// means empty defaults; a missing card or malformed content is an error.
+    pub fn card_with_content(&self, id: Id) -> Result<(Card, CardContent)> {
+        let (parent_id, title, column, pause, revision, description, checks):
+            (Option<Id>, String, String, String, i64, Option<String>, Option<String>) =
+            self.conn.query_row(
+                "SELECT c.parent_id,c.title,c.column_name,c.pause,c.revision,x.description,x.acceptance_checks
+                 FROM cards c LEFT JOIN runtime_board_card_content x ON x.card_id=c.id WHERE c.id=?1",
+                [id],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+            ).with_context(|| format!("card {id} not found or content unreadable"))?;
+        let content = decode_content(description, checks)?;
+        Ok((
+            Card {
+                id,
+                parent_id,
+                title,
+                column: Column::parse(&column)?,
+                pause: Pause::parse(&pause)?,
+                revision,
+            },
+            content,
+        ))
+    }
+    /// Apply independent content updates to a non-project card and record one
+    /// attributed revision. Runtime briefs and products are not editable here.
+    /// Keep preserves a field, Set replaces it and Clear restores its empty
+    /// default. Even a no-op patch increments the revision and fences old claims.
+    /// Existing history records card/dependency snapshots, not content history.
+    pub fn edit_card_content(
+        &mut self,
+        id: Id,
+        expected_revision: i64,
+        patch: &ContentPatch,
+        a: &Attribution,
+    ) -> Result<Card> {
+        ensure!(!a.actor.trim().is_empty(), "actor is required");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = get_card(&tx, id)?;
+        ensure!(old.parent_id.is_some(), "projects do not have card content");
+        ensure!(old.revision == expected_revision, "revision conflict");
+        let next = expected_revision
+            .checked_add(1)
+            .context("card revision overflow")?;
+        let mut content = read_content(&tx, id)?;
+        patch.apply(&mut content);
+        write_content(&tx, id, &content)?;
+        ensure!(
+            tx.execute(
+                "UPDATE cards SET revision=?1 WHERE id=?2 AND revision=?3",
+                params![next, id, expected_revision]
+            )? == 1,
+            "revision conflict"
+        );
+        let card = get_card(&tx, id)?;
+        save_revision(&tx, &card, a)?;
+        tx.commit()?;
+        Ok(card)
     }
     pub fn history(&self, id: Id) -> Result<Vec<Revision>> {
         get_card(&self.conn, id)?;
@@ -868,14 +1009,26 @@ CREATE TABLE IF NOT EXISTS output_history (
     FOREIGN KEY(card_id,generation) REFERENCES claims(card_id,generation)
 );
 "#;
+// The shipped reader rejects unknown board tables, but deliberately skips
+// runtime_* tables. Reserve one name in that namespace for this board-owned
+// extension so both releases can open and edit the same version-1 database.
+const CONTENT_SCHEMA: &str = r#"
+CREATE TABLE runtime_board_card_content (
+    card_id INTEGER PRIMARY KEY REFERENCES cards(id),
+    description TEXT NOT NULL,
+    acceptance_checks TEXT NOT NULL
+);
+"#;
 const STORAGE_SCHEMA_VERSION: i64 = 1;
 
-/// Initialize an empty database or adopt exactly the previously shipped,
-/// unversioned schema. Unknown schemas are never modified.
+/// Initialize or extend a recognized board schema. Keep the base version and
+/// table definitions readable by pre-content releases.
 fn initialize_schema(conn: &mut Connection) -> Result<()> {
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(SCHEMA)?;
-    let expected = schema_objects(&reference)?;
+    let legacy = schema_objects(&reference)?;
+    reference.execute_batch(CONTENT_SCHEMA)?;
+    let current = schema_objects(&reference)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
@@ -885,8 +1038,11 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
     let actual = schema_objects(&tx)?;
     if version == 0 && actual.is_empty() {
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(CONTENT_SCHEMA)?;
+    } else if actual == legacy {
+        tx.execute_batch(CONTENT_SCHEMA)?;
     } else {
-        ensure!(actual == expected, "incompatible board schema");
+        ensure!(actual == current, "incompatible board schema");
     }
     if version == 0 {
         tx.pragma_update(None, "user_version", STORAGE_SCHEMA_VERSION)?;
@@ -898,22 +1054,27 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
 fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, String)>> {
     let mut statement = conn.prepare(
         "SELECT type,name,sql FROM sqlite_master
-         WHERE name NOT LIKE 'sqlite_%'
-           AND NOT (name GLOB 'runtime_*' AND
-                    (type='table' OR (type='index' AND tbl_name GLOB 'runtime_*')))
+         WHERE (name NOT LIKE 'sqlite_%' OR
+                (tbl_name = 'runtime_board_card_content' COLLATE NOCASE AND name NOT GLOB 'sqlite_*'))
+           AND NOT (name GLOB 'runtime_*' AND tbl_name != 'runtime_board_card_content' COLLATE NOCASE
+                    AND (type='table' OR (type='index' AND tbl_name GLOB 'runtime_*')))
          ORDER BY type,name",
     )?;
     let objects = statement
         .query_map([], |row| {
+            let name: String = row.get(1)?;
             let sql: String = row.get(2)?;
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
+            // Preserve the shipped base-schema comparison, but require the
+            // known SQLite definition for the one extension we own.
+            let sql = if name == "runtime_board_card_content" {
+                sql
+            } else {
                 sql.chars()
                     .filter(|ch| !ch.is_whitespace())
                     .flat_map(char::to_lowercase)
-                    .collect(),
-            ))
+                    .collect()
+            };
+            Ok((row.get(0)?, name, sql))
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(objects)
@@ -1003,6 +1164,53 @@ fn bind_output(tx: &Transaction<'_>, claim: &Claim, name: &str, product_id: Id) 
         params![claim.card_id, claim.generation, name, product_id],
     )?;
     tx.execute("INSERT INTO outputs(card_id,name,product_id) VALUES(?1,?2,?3) ON CONFLICT(card_id,name) DO UPDATE SET product_id=excluded.product_id",params![claim.card_id,name,product_id])?;
+    Ok(())
+}
+
+fn decode_content(description: Option<String>, checks: Option<String>) -> Result<CardContent> {
+    match (description, checks) {
+        (None, None) => Ok(CardContent::default()),
+        (Some(description), Some(checks)) => Ok(CardContent {
+            description,
+            acceptance_checks: serde_json::from_str(&checks)
+                .context("decode card acceptance checks")?,
+        }),
+        _ => bail!("incomplete card content"),
+    }
+}
+
+fn read_content(conn: &Connection, id: Id) -> Result<CardContent> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT description,acceptance_checks FROM runtime_board_card_content WHERE card_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        None => Ok(CardContent::default()),
+        Some((description, checks)) => decode_content(Some(description), Some(checks)),
+    }
+}
+
+fn write_content(conn: &Connection, id: Id, content: &CardContent) -> Result<()> {
+    if *content == CardContent::default() {
+        conn.execute(
+            "DELETE FROM runtime_board_card_content WHERE card_id=?1",
+            [id],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO runtime_board_card_content(card_id,description,acceptance_checks)
+             VALUES(?1,?2,?3) ON CONFLICT(card_id) DO UPDATE
+             SET description=excluded.description,acceptance_checks=excluded.acceptance_checks",
+            params![
+                id,
+                content.description,
+                serde_json::to_string(&content.acceptance_checks)?
+            ],
+        )?;
+    }
     Ok(())
 }
 
