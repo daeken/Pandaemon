@@ -2,14 +2,16 @@
 # Run only with locally built binaries; no build, installer, worker, or downloads.
 set -euo pipefail
 if [[ $(/usr/bin/uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]] ||
-    ! { [[ $# == 1 ]] || [[ $# == 4 && ( $2 == --ordinary || $2 == --spec ) ]]; }; then
-    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY [{--ordinary|--spec} PLAYWRIGHT_MODULES HEADLESS_SHELL]' >&2
+    ! { [[ $# == 1 ]] || [[ $# == 4 && ( $2 == --ordinary || $2 == --spec ) ]] || [[ $# == 5 && $2 == --mac-parity ]]; }; then
+    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY [{--ordinary|--spec} PLAYWRIGHT_MODULES HEADLESS_SHELL | --mac-parity PLAYWRIGHT_MODULES HEADLESS_SHELL XCTEST_BUNDLE]' >&2
     exit 2
 fi
 node=${WEB_SMOKE_NODE:-$(command -v node || true)}
 chrome=${WEB_SMOKE_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
 mode=cdp
-if [[ $# == 4 ]]; then
+xctest=
+test_bundle=
+if [[ $# -ge 4 ]]; then
     mode=${2#--}
     modules=$(cd "$3" && pwd -P)
     shell_binary=$4
@@ -18,6 +20,16 @@ if [[ $# == 4 ]]; then
         exit 2
     fi
     chrome=$shell_binary
+fi
+if [[ $mode == mac-parity ]]; then
+    bundle=$(cd "$5" && pwd -P)
+    xctest=$(/usr/bin/xcrun --find xctest)
+    test_bundle=${bundle##*/}
+    if [[ ! -x $xctest || ( $test_bundle != PandaemonMacPackageTests.xctest && $test_bundle != PandaemonMacTests.xctest ) ||
+          ! -x "$bundle/Contents/MacOS/${test_bundle%.xctest}" ]]; then
+        echo 'Supply the locally built PandaemonMac[Package]Tests.xctest bundle and an existing Xcode xctest runner.' >&2
+        exit 2
+    fi
 fi
 if [[ $node != /* || $chrome != /* || ! -x $node || ! -x $chrome ]]; then
     echo 'Install nothing: supply absolute paths to existing Node and browser binaries.' >&2
@@ -61,6 +73,9 @@ if [[ $mode != cdp ]]; then
         /bin/cp "$scripts/web-smoke-spec.mjs" "$root/"
     fi
 fi
+if [[ $mode == mac-parity ]]; then
+    /bin/cp -RL "$bundle" "$root/$test_bundle"
+fi
 cd "$root"
 # Chrome needs its private profile plus a filesystem-only singleton socket in
 # the macOS per-user temp directory. No background network or remote peer can
@@ -85,6 +100,6 @@ policy+="$intake_scratch))"
 /usr/bin/env -i HOME="$root/home" CFFIXED_USER_HOME="$root/home" TMPDIR="$root/tmp/" \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
     /usr/bin/sandbox-exec -D "RUN=$root" -D "REAL_HOME=$operator_home" -D "USER_TMP=$user_tmp" \
-    -p "$policy" "$node" "$root/web-smoke.mjs" "$root" "$chrome" "$mode" &
+    -p "$policy" "$node" "$root/web-smoke.mjs" "$root" "$chrome" "$mode" "$xctest" "$test_bundle" &
 driver=$!
 wait "$driver"

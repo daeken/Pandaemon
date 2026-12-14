@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Chrome, SmokeError } from './web-smoke-chrome.mjs';
 
-const [, , root, chromeBinary, mode] = process.argv;
+const [, , root, chromeBinary, mode, xctest, testBundle] = process.argv;
 const home = join(root, 'board');
 const bin = name => join(root, 'bin', name);
 const run = promisify(execFile);
@@ -166,6 +166,76 @@ async function exerciseChromium(launch, fixtures) {
   } finally {
     await browser.close();
   }
+}
+
+async function exerciseMacParity(launch, { child, nested }) {
+  stage = 'Mac Store and authenticated HTTP parity';
+  await new Promise((resolve, reject) => {
+    const test = execFile(xctest, ['-XCTest',
+      'PandaemonMacTests.WebBoardParityTests/testSameNestedBoardThroughStoreAndAuthenticatedWeb',
+      join(root, testBundle)], {
+      timeout: 75_000, killSignal: 'SIGKILL', maxBuffer: 512 * 1024,
+      env: { ...process.env, PANDAEMON_MAC_WEB_PARITY: '1', PANDAEMON_HOME: home,
+        PANDAEMON_CLI: bin('panda'), PANDAEMON_PARITY_PARENT: String(child.id),
+        PANDAEMON_PARITY_CARD: String(nested.id) },
+    }, (error, stdout, stderr) => {
+      // Report only fixed phase names, source line numbers and exit status, never test or HTTP output.
+      const output = `${stdout}\n${stderr}`;
+      const phases = [...output.matchAll(/^PARITY ([a-z-]{1,32})$/gm)].map(match => match[1]);
+      const lines = [...output.matchAll(/WebBoardParityTests\.swift:(\d{1,4}): error:/g)].map(match => Number(match[1]));
+      if (error || phases.at(-1) !== 'complete') {
+        const exit = typeof error?.code === 'number' ? error.code : error?.signal ?? 'unknown';
+        reject(new SmokeError(`XCTest failed (exit ${exit}, phase ${phases.at(-1) ?? 'startup'}, source lines ${lines.join(',') || 'none'})`));
+      } else resolve();
+    });
+    test.stdin.on('error', () => {}); // The sanitized XCTest result handles early exit.
+    test.stdin.end(`${launch.href}\n`);
+  });
+  console.log('PASS production Mac Store and web API: nested board, status, exact history, both writers and stale rejection');
+
+  stage = 'Playwright readback of Mac-edited nested card';
+  const { openChromium } = await import('./web-smoke-playwright.mjs');
+  const browser = await openChromium({ chromeBinary, launch, requireThat });
+  try {
+    const page = await browser.newPage();
+    await page.getByRole('heading', { name: project, exact: true }).waitFor();
+    stage = 'Playwright root project status';
+    await page.getByRole('link', { name: 'Project details', exact: true }).click();
+    await page.locator('.detail-meta').getByText('Priority: Paused', { exact: true }).waitFor();
+    stage = 'Playwright nested lane and link';
+    await page.getByRole('link', { name: 'Open child board for Seed idea', exact: true }).click();
+    await page.getByRole('heading', { name: 'Seed idea', exact: true }).waitFor();
+    const card = page.locator(`.lane-backlog ${tile(nested.id)}`);
+    const hash = `#project=${child.id}&card=${nested.id}`;
+    requireThat(await card.getAttribute('href') === hash, 'Unexpected stable nested card route');
+    await card.and(page.getByRole('link', { name: 'Parity final title', exact: true })).click();
+    await page.getByRole('heading', { name: 'Parity final title', exact: true }).waitFor();
+    stage = 'Playwright nested link reload';
+    await page.reload();
+    await page.getByRole('heading', { name: 'Parity final title', exact: true }).waitFor();
+    requireThat(page.url() === `${launch.origin}/${hash}`, 'Reload changed the stable nested card route');
+    stage = 'Playwright nested breadcrumb';
+    await page.locator('.crumbs').getByRole('link', { name: project, exact: true }).waitFor();
+    stage = 'Playwright nested status and content';
+    const detail = page.locator('.inspector');
+    const labels = await detail.locator('.detail-meta .pill').allTextContents();
+    requireThat(sameList(labels, ['Backlog', 'Priority: Paused', 'Revision 5']), 'Unexpected nested detail status or revision');
+    const prose = await detail.evaluate(panel => [...panel.children].filter(node => node.matches('p.prose')).map(node => node.textContent));
+    requireThat(prose.includes('Mac retained draft\n <literal> '), 'Browser did not render exact saved Mac prose');
+    requireThat(sameList(await detail.locator('.acceptance > li').allTextContents(), ['Web winner']), 'Browser did not render the preserved web check');
+    stage = 'Playwright nested history';
+    await detail.locator('.history summary').filter({ hasText: /^Revisions \(5\)$/ }).click();
+    const revisionTitles = await detail.locator('.history details[open] .history-title').allTextContents();
+    requireThat(sameList(revisionTitles, [
+      'Revision 5 · Parity final title · Sera · Backlog',
+      'Revision 4 · Parity final title · parity/web · Backlog',
+      'Revision 3 · Parity web title · Sera · Backlog',
+      'Revision 2 · Parity web title · parity/web · Backlog',
+      'Revision 1 · Nested fixture · web-smoke/cli · Backlog',
+    ]), 'Browser did not render the same revision history in newest-first order');
+    browser.checkRequests();
+  } finally { await browser.close(); }
+  console.log('PASS same-server Chromium readback: stable nested link and reload, status, final content and revision attribution');
 }
 
 async function exercise(launch, { child, nested }, openTab, version) {
@@ -335,6 +405,8 @@ try {
     const { exerciseSpec } = await import('./web-smoke-spec.mjs');
     await exerciseSpec({ root, chromeBinary, launch, cli, cliOutput, fixtures, requireThat,
       setStage: value => { stage = value; requireThat(!interrupted, 'Interrupted'); } });
+  } else if (mode === 'mac-parity') {
+    await exerciseMacParity(launch, fixtures);
   } else if (mode === 'ordinary') {
     stage = 'Playwright Chromium ordinary startup and authentication';
     await exerciseChromium(launch, fixtures);

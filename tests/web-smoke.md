@@ -34,6 +34,37 @@ This is a disposable workflow smoke test, not a complete browser compatibility, 
 
 Verification: two independent `--ordinary` invocations passed against binaries built from `efef43d` (arm64 macOS 27.0.1, Node 22.23.4, Playwright 1.66.0-alpha-2026-12-10 and Chromium headless shell build 1255). The `--spec` regression passed with the shared harness as well.
 
+## Same-server Mac Store and browser parity (c-e874b3b2)
+
+Build the Rust binaries as above. Build the local Mac test bundle from the same checkout; `--disable-sandbox` here disables SwiftPM's **nested** manifest sandbox because the outer network-denial sandbox is already active:
+
+```sh
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  swift test --disable-sandbox --package-path mac --scratch-path target/mac-parity \
+  --filter WebBoardParityTests
+
+bash scripts/tests/web-smoke.sh target/debug --mac-parity \
+  /absolute/path/to/node_modules \
+  /absolute/path/to/chrome-headless-shell \
+  target/mac-parity/out/Products/Debug/PandaemonMacTests.xctest
+```
+
+Use the bundle produced by your SwiftPM (`PandaemonMacPackageTests.xctest` under the scratch directory's `debug/` on older toolchains). The first command builds the test and should **skip** it without opt-in. The smoke wrapper copies the bundle and tools into its disposable run and alone enables the case. It passes the private bridge launch link to XCTest over stdin, not through argv, environment, files, or logs. Chromium authenticates independently against that same bridge. No worker is started.
+
+- The unmodified Mac `Store()` uses the real CLI and production `Board`/`Card` decoding. Its root, nested child membership, breadcrumb, column, scheduling status, and revision match the authenticated board. Its selected-card history matches the HTTP history as JSON, including after writes and stale attempts.
+- A web PATCH changes the nested card's title, multiline prose, and ordered checks; a Mac refresh returns them. A Mac scheduling edit becomes visible over HTTP; a stale web PATCH receives HTTP 409 and changes neither the card nor its history. The Mac then rejects an old draft after a second web write, retains the draft, and explicitly reapplies only its changed prose while preserving the web winner's title and checks. History contains exactly five attributed revisions under one ID.
+- Playwright reads the same edited card from the same server, checks the root and nested status, reloads the stable project/card link, and verifies both writers' content and all five revision rows. This is native Store coverage, not a screen-driven SwiftUI test. Mac labels the setting “Scheduling”; the web detail labels the same value “Priority.”
+
+**Recorded result:** On server/CLI/browser assets from `f0ca22d` (arm64 macOS 27.0.1, Swift 6.4.2, Node 22.23.4, Playwright 1.66.0-alpha-2026-12-10, Chromium headless shell build 1255), the opt-in smoke reported:
+
+```text
+PASS production Mac Store and web API: nested board, status, exact history, both writers and stale rejection
+PASS same-server Chromium readback: stable nested link and reload, status, final content and revision attribution
+PASS disposable Pandaemon web smoke
+```
+
+The default Mac suite reported 98 tests, 4 opt-in skips, 0 failures. The existing offline `cargo test --locked --offline --test recovery web_cli:: -- --test-threads=1` reported 4 passed under loopback-only networking. No production code, live board or service, real credential, or Keruba was used for this proof.
+
 ## Google Chrome / CDP diagnostics
 
 The original invocation, `bash scripts/tests/web-smoke.sh target/debug`, still runs the ordinary board workflow using the installed Google Chrome and DevTools **pipes** (no remote debugging TCP port). `WEB_SMOKE_CHROME` can select a different existing binary outside the protected home; the default is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. After bounded HTTP readiness, Chrome separately loads the unauthenticated stylesheet before enabling the DevTools request gate and authenticating. This distinguishes bridge readiness from browser startup.
