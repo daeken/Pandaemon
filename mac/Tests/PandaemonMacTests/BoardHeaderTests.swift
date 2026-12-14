@@ -29,8 +29,8 @@ final class BoardHeaderTests: XCTestCase {
 
         loader.enqueue(try board(cards: 0, total: "0", truncated: 0))
         store.refresh()
-        try await waitUntil { store.totalCards == 0 }
-        try await expect(window, contains: ["Entire board: 0 cards total", "No board available"], missing: [warningPrefix])
+        try await waitUntil { store.boardRead == .unconfirmed }
+        try await expect(window, contains: ["Entire board: 1 card total", "Board contents unconfirmed"], missing: [warningPrefix])
 
         loader.enqueue(try board(cards: 2, total: nil, truncated: 7))
         store.refresh()
@@ -149,7 +149,7 @@ final class BoardHeaderTests: XCTestCase {
     func testFeatureProgressAppearsOnTileHeaderAndDetail() async throws {
         let loader = BoardLoader()
         let cards = [
-            #"{"id":1,"title":"Root"}"#,
+            #"{"id":1,"parent_id":null,"title":"Root"}"#,
             #"{"id":76,"parent_id":1,"title":"Reviewed change","column":"Backlog","kind":"project","key":"feature","feature":{"id":"fixture","release":false},"completed_children":6,"total_children":6}"#,
             #"{"id":82,"parent_id":76,"title":"Verification","column":"Done","kind":"verification","key":"verify","feature":{"id":"fixture","release":false},"verification_outcome":"passed"}"#
         ] + (77...81).map { #"{"id":\#($0),"parent_id":76,"title":"Child","column":"Done"}"# }
@@ -173,7 +173,7 @@ final class BoardHeaderTests: XCTestCase {
     }
 
     private func board(cards: Int, total: String?, truncated: Int) throws -> Board {
-        let fixtures = [#"{"id":1,"title":"Root"}"#, #"{"id":2,"parent_id":1,"title":"Visible child"}"#]
+        let fixtures = [#"{"id":1,"parent_id":null,"title":"Root"}"#, #"{"id":2,"parent_id":1,"title":"Visible child"}"#]
         let totalField = total.map { ",\"total_cards\":\($0)" } ?? ""
         let json = "{\"cards\":[\(fixtures.prefix(cards).joined(separator: ","))],\"truncated\":\(truncated)\(totalField)}"
         return try JSONDecoder().decode(Board.self, from: Data(json.utf8))

@@ -1,6 +1,38 @@
 import Foundation
 import SwiftUI
 
+enum BoardReadState: Equatable {
+    case waiting
+    case connected
+    case uninitialized
+    case unconfirmed
+    case failed(String)
+}
+
+private struct BootstrapReceipt: Decodable {
+    let feature: Int
+    let planning: Int
+    let ideas: [Int]
+
+    static func read(_ data: Data) throws -> Self {
+        guard let receipt = try? JSONDecoder().decode(Self.self, from: data),
+              !receipt.ideas.isEmpty,
+              receipt.ids.allSatisfy({ $0 > 1 }),
+              Set(receipt.ids).count == receipt.ids.count else {
+            throw CLIError.invalidOutput("Could not read the Bootstrap receipt.")
+        }
+        return receipt
+    }
+
+    private var ids: [Int] { [feature, planning] + ideas }
+
+    func isVisible(on board: Board) -> Bool {
+        board.cards.contains { $0.id == feature && $0.parentID == 1 }
+            && board.cards.contains { $0.id == planning && $0.parentID == feature }
+            && ideas.allSatisfy { id in board.cards.contains { $0.id == id && $0.parentID == 1 } }
+    }
+}
+
 @MainActor
 final class Store: ObservableObject {
     @Published var cards: [Card] = []
@@ -11,6 +43,11 @@ final class Store: ObservableObject {
     @Published var error: String?
     @Published var busy = false
     @Published var loading = false
+    @Published private(set) var boardRead: BoardReadState = .waiting
+    @Published private(set) var bootstrapNotice: String?
+    private var bootstrapAttempted = false
+    private var bootstrapReceipt: BootstrapReceipt?
+    private var setupGeneration: Int?
     @Published var history = ""
     @Published var historyError: String?
     @Published var answer = ""
@@ -20,15 +57,15 @@ final class Store: ObservableObject {
     @Published private(set) var contentDrafts: [Int: ContentDraft] = [:]
     private var contentError: String?
     private var pendingAdd: AddDraft?
-    private let cli = CLI()
+    private let cli: CLI
     private let loadBoard: () throws -> Board
     private let runMutation: ([String]) throws -> Data
     private let boardQueue: DispatchQueue
     private let readHistory: (Int) throws -> String
 
-    init(loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil,
+    init(cli: CLI = CLI(), loadBoard: (() throws -> Board)? = nil, runMutation: (([String]) throws -> Data)? = nil,
          boardQueue: DispatchQueue = .global(qos: .userInitiated), readHistory: ((Int) throws -> String)? = nil) {
-        let cli = CLI()
+        self.cli = cli
         self.loadBoard = loadBoard ?? { try cli.board() }
         self.runMutation = runMutation ?? { try cli.run($0) }
         self.boardQueue = boardQueue
@@ -63,16 +100,31 @@ final class Store: ObservableObject {
     private var detailGeneration = 0
     // Shared by normal refreshes and mutation results (including recovery loads).
     private var boardGeneration = 0
-    private var refreshing = false
+    @Published private(set) var refreshing = false
     private var refreshPending = false
 
     var tree: BoardTree { BoardTree(cards: cards) }
     var selected: Card? { tree.card(selectedID) }
     var releaseLogHome: String? { cli.durableHome }
 
-    func refresh() {
-        guard !refreshing else { refreshPending = true; return }
-        // Pending ticks don't supersede anything until the next load actually starts.
+    var boardHome: String? { cli.environment["PANDA_SOCKET"] ?? cli.durableHome }
+    var boardFailure: String? {
+        if case .failed(let detail) = boardRead { return detail }
+        return nil
+    }
+    var canBootstrap: Bool {
+        boardRead == .uninitialized && setupGeneration == boardGeneration
+            && !refreshing && !refreshPending && !busy && !bootstrapAttempted
+    }
+
+    func refresh(replacingInFlight: Bool = true) {
+        if refreshing {
+            // An explicit Retry needs a new observation. Poll ticks coalesce without
+            // starving slow reads; only the next actual poll advances the generation.
+            if replacingInFlight { boardGeneration += 1 }
+            refreshPending = true
+            return
+        }
         boardGeneration += 1
         let generation = boardGeneration
         refreshing = true
@@ -86,10 +138,10 @@ final class Store: ObservableObject {
                 if self.boardGeneration == generation {
                     switch result {
                     case .success(let board):
-                        self.apply(board)
+                        self.acceptBoard(board)
                         self.error = self.contentError
-                        if self.currentID == nil, let root = board.cards.first(where: { $0.parentID == nil }) { self.currentID = root.id }
                     case .failure(let error):
+                        self.boardRead = .failed(error.localizedDescription)
                         let message = "Refresh failed: \(error.localizedDescription)"
                         self.error = self.contentError.map { $0 + " " + message } ?? error.localizedDescription
                         for id in Array(self.contentDrafts.keys) {
@@ -108,6 +160,49 @@ final class Store: ObservableObject {
                     self.refreshPending = false
                     self.refresh()
                 }
+            }
+        }
+    }
+
+    private func acceptBoard(_ board: Board) {
+        let unconfirmed = board.cards.count <= 1 && !board.setupEligible
+        // An inconclusive near-empty response is not evidence that loaded projects vanished.
+        if !unconfirmed || (cards.count <= 1 && !board.cards.isEmpty) {
+            apply(board)
+            if tree.card(currentID) == nil { currentID = cards.first(where: { $0.parentID == nil })?.id }
+        }
+        boardRead = board.setupEligible ? .uninitialized : unconfirmed ? .unconfirmed : .connected
+        setupGeneration = board.setupEligible ? boardGeneration : nil
+        if let receipt = bootstrapReceipt {
+            if receipt.isVisible(on: board) {
+                bootstrapNotice = "Bootstrap completed. The development graph is on the board."
+                bootstrapReceipt = nil
+            } else {
+                bootstrapNotice = "Bootstrap was acknowledged, but its graph is not yet confirmed on this board. Inspect or retry the board read; do not repeat Bootstrap."
+            }
+        }
+    }
+
+    func bootstrap() {
+        guard canBootstrap else { return }
+        bootstrapAttempted = true
+        busy = true
+        bootstrapNotice = "Bootstrap requested…"
+        let run = runMutation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try BootstrapReceipt.read(run(["bootstrap"])) }
+            DispatchQueue.main.async {
+                self.busy = false
+                // A read during the write may not include its effects. The result is
+                // operation evidence only; never let it replace a board observation.
+                switch result {
+                case .success(let receipt):
+                    self.bootstrapReceipt = receipt
+                    self.bootstrapNotice = "Bootstrap acknowledged. Checking the board…"
+                case .failure(let error):
+                    self.bootstrapNotice = "Bootstrap failed or its outcome is unknown: \(error.localizedDescription) Inspect the board; do not repeat Bootstrap without checking its outcome."
+                }
+                self.refresh()
             }
         }
     }
@@ -139,7 +234,7 @@ final class Store: ObservableObject {
     }
 
     func mutate(_ args: [String], after: (() -> Void)? = nil) {
-        guard !busy else { return }
+        guard args.first != "bootstrap", !busy else { return }
         busy = true
         let runMutation = runMutation
         DispatchQueue.global(qos: .userInitiated).async {
@@ -161,10 +256,13 @@ final class Store: ObservableObject {
         let generation = boardGeneration
         let loadBoard = loadBoard
         boardQueue.async {
-            guard let board = try? loadBoard() else { return }
+            let result = Result { try loadBoard() }
             DispatchQueue.main.async {
                 guard self.boardGeneration == generation else { return }
-                self.apply(board)
+                switch result {
+                case .success(let board): self.acceptBoard(board)
+                case .failure(let error): self.boardRead = .failed(error.localizedDescription)
+                }
             }
         }
     }

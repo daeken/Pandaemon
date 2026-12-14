@@ -37,6 +37,8 @@ struct OrdinaryContent: Decodable, Hashable {
 struct Card: Decodable, Identifiable, Hashable {
     let id: Int
     let parentID: Int?
+    // A missing parent is not proof that this is the server's root.
+    let hasExplicitNullParent: Bool
     let title: String
     let column: String
     let pause: String
@@ -69,6 +71,11 @@ struct Card: Decodable, Identifiable, Hashable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(Int.self, forKey: .id)
         parentID = try values.decodeIfPresent(Int.self, forKey: .parentID)
+        if values.contains(.parentID) {
+            hasExplicitNullParent = try values.decodeNil(forKey: .parentID)
+        } else {
+            hasExplicitNullParent = false
+        }
         title = try values.decode(String.self, forKey: .title)
         column = try values.decodeIfPresent(String.self, forKey: .column) ?? "Backlog"
         pause = try values.decodeIfPresent(String.self, forKey: .pause) ?? "Normal"
@@ -125,6 +132,12 @@ struct Board: Decodable {
     let cards: [Card]
     let truncated: Int
     let totalCards: Int?
+    let isComplete: Bool
+
+    var setupEligible: Bool {
+        isComplete && cards.count == 1 && cards[0].id == 1 && cards[0].hasExplicitNullParent
+            && (cards[0].totalChildren ?? 0) == 0 && (cards[0].completedChildren ?? 0) == 0
+    }
 
     enum CodingKeys: String, CodingKey {
         case cards, truncated
@@ -139,12 +152,15 @@ struct Board: Decodable {
            returnedCards != cards.count {
             throw DecodingError.dataCorruptedError(forKey: .returnedCards, in: values, debugDescription: "Returned card count does not match cards")
         }
+        guard Set(cards.map(\.id)).count == cards.count else {
+            throw DecodingError.dataCorruptedError(forKey: .cards, in: values, debugDescription: "Duplicate card IDs")
+        }
         let explicitTruncated = try values.decodeIfPresent(Int.self, forKey: .truncated)
-        truncated = explicitTruncated ?? 0
-        if truncated < 0 {
+        if let explicitTruncated, explicitTruncated < 0 {
             throw DecodingError.dataCorruptedError(forKey: .truncated, in: values, debugDescription: "Omitted card count cannot be negative")
         }
         totalCards = try values.decodeIfPresent(Int.self, forKey: .totalCards)
+        isComplete = totalCards == cards.count || explicitTruncated == 0
         if let totalCards {
             guard totalCards >= cards.count else {
                 throw DecodingError.dataCorruptedError(forKey: .totalCards, in: values, debugDescription: "Board total is less than returned card count")
@@ -153,6 +169,7 @@ struct Board: Decodable {
                 throw DecodingError.dataCorruptedError(forKey: .totalCards, in: values, debugDescription: "Board total is inconsistent with omitted card count")
             }
         }
+        truncated = explicitTruncated ?? 0
     }
 }
 

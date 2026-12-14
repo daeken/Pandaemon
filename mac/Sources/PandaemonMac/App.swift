@@ -25,19 +25,9 @@ struct MainView: View {
         VStack(spacing: 0) {
             header
             BoardNotices()
-            if store.loading { Spacer(); ProgressView("Loading board…"); Spacer() }
-            else if store.cards.isEmpty {
-                Spacer()
-                VStack(spacing: 8) {
-                    Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundColor(.secondary)
-                    BoardDisplayText("No board available", style: .title3)
-                    Text("Start Pandaemon and refresh to see your projects.").foregroundColor(.secondary)
-                    HStack {
-                        Button("Refresh") { store.refresh() }
-                        Button("Bootstrap Pandaemon") { store.mutate(["bootstrap"]) }.disabled(store.busy)
-                    }
-                    Text("Bootstrap prepares the initial local board; deployment may take a moment.").font(.caption).foregroundColor(.secondary)
-                }
+            if store.cards.isEmpty { Spacer() }
+            BoardRecoveryPresentation()
+            if store.cards.isEmpty {
                 Spacer()
             } else {
                 HStack(spacing: 0) {
@@ -51,7 +41,7 @@ struct MainView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { store.refresh() }
-        .onReceive(refreshTicks) { _ in store.refresh() }
+        .onReceive(refreshTicks) { _ in store.refresh(replacingInFlight: false) }
         .sheet(item: $addDraft) { AddCard(draft: $0) }
         .sheet(isPresented: $statusVisible) { StatusView() }
     }
@@ -111,6 +101,83 @@ struct MainView: View {
     }
 }
 
+private struct BoardRecoveryPresentation: View {
+    @EnvironmentObject private var store: Store
+
+    var body: some View {
+        if store.boardRead != .connected || store.bootstrapNotice != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                switch store.boardRead {
+                case .waiting:
+                    ProgressView("Loading board…")
+                case .failed(let detail):
+                    BoardDisplayText("Could not connect to or read the Pandaemon board", style: .title3)
+                    if !store.cards.isEmpty { BoardDisplayText("Showing the last loaded board.") }
+                    BoardDisplayText(detail, selectable: true)
+                    if let home = store.boardHome { BoardDisplayText("Selected board home: \(home)", selectable: true) }
+                    BoardDisplayText("Check the configured CLI path. Start or reconnect the existing Pandaemon service for this same home, then retry. Do not initialize a new home or seed a graph to recover a connection. See Safe board recovery in mac/README.md.")
+                    retry
+                case .unconfirmed:
+                    BoardDisplayText("Board contents unconfirmed", style: .title3)
+                    if !store.cards.isEmpty { BoardDisplayText("Showing the last loaded board data.") }
+                    BoardDisplayText("The reply does not confirm a complete, root-only board. Retry to check the board again.")
+                    retry
+                case .uninitialized:
+                    BoardDisplayText(store.refreshing ? "Checking the board…" : "Connected — only the built-in root is on this board", style: .title3)
+                    if let home = store.boardHome { BoardDisplayText("Selected board home: \(home)", selectable: true) }
+                    if store.canBootstrap {
+                        BoardDisplayText("Optional Bootstrap adds Pandaemon’s built-in development exercise under this root: a feature, its planning card, and follow-up ideas. It does not start the service or deploy a release.")
+                    }
+                    HStack {
+                        retry
+                        if store.canBootstrap {
+                            BoardActionButton(title: "Bootstrap Pandaemon", id: "board-bootstrap") { store.bootstrap() }
+                        }
+                    }
+                case .connected:
+                    EmptyView()
+                }
+                if let notice = store.bootstrapNotice { BoardDisplayText(notice, selectable: true) }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var retry: some View {
+        HStack {
+            BoardActionButton(title: "Retry", id: "board-retry") { store.refresh() }
+            if store.refreshing { ProgressView().controlSize(.small).accessibilityLabel("Checking the board") }
+        }
+    }
+}
+
+// Native actions retain AppKit keyboard and accessibility behavior and can be
+// exercised through target/action in an offscreen production window.
+private struct BoardActionButton: NSViewRepresentable {
+    let title: String
+    let id: String
+    let action: () -> Void
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(_ action: @escaping () -> Void) { self.action = action }
+        @objc func press(_ sender: NSButton) { action() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action) }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.press(_:)))
+        button.setAccessibilityIdentifier(id)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+    }
+}
+
 // These views read the same Store used by the window; the total is independent
 // of the current navigation context and of the returned-card count.
 struct BoardTotalLabel: View {
@@ -129,7 +196,7 @@ struct BoardNotices: View {
     @EnvironmentObject private var store: Store
 
     var body: some View {
-        if let error = store.error {
+        if let error = store.error, error != store.boardFailure {
             HStack(alignment: .top) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
                 BoardDisplayText(error, selectable: true)
