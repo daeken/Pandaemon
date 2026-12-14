@@ -211,6 +211,93 @@ fn web_real_board_and_history_match_cli_with_revision_safe_mutations() {
     web.get("/api/history/9999999").error(404);
 }
 
+#[test]
+fn web_bearer_is_listener_scoped_and_history_is_not_public() {
+    let h = Harness::new(350);
+    h.confirmed(&h.server, "web-session-fixture");
+    h.edit("Disposable boundary board", true, "Fixture");
+    let first = Web::launch(&h);
+    let second = Web::launch(&h);
+    assert_ne!(first.address, second.address);
+    assert!(first.token != second.token, "web listeners reused a bearer");
+    let deployments = h.status()["deployments"].clone();
+
+    let added = first
+        .write(
+            "POST",
+            "/api/cards",
+            &json!({"parent":1,"column":"backlog","title":"Synthetic past title","actor":"Fixture"})
+                .to_string(),
+        )
+        .json(201);
+    let id = added["id"].as_i64().unwrap().to_string();
+    let history_path = format!("/api/history/{id}");
+    let patch_path = format!("/api/cards/{id}");
+    let patch =
+        json!({"expected_revision":1,"title":"Synthetic current title","actor":"Second tab"});
+    let body = patch.to_string();
+    let snapshot = first.get("/api/board").json(200);
+    let original_history = first.get(&history_path).json(200);
+
+    for (listener, foreign) in [(&first, &second), (&second, &first)] {
+        let host = listener.host();
+        let origin = listener.origin();
+        for auth in [String::new(), foreign.auth()] {
+            for path in ["/api/board", &history_path] {
+                let rejected = listener.req("GET", path, &format!("{host}{auth}"), "");
+                assert_eq!(rejected.headers["www-authenticate"], "Bearer");
+                rejected.error(401);
+            }
+            listener
+                .req(
+                    "PATCH",
+                    &patch_path,
+                    &format!("{host}{origin}{auth}Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()),
+                    &body,
+                )
+                .error(401);
+        }
+        let permit = format!("{host}{origin}{}", listener.auth());
+        for (wrong_method, path, allowed) in [
+            ("HEAD", "/", "GET"),
+            ("POST", "/api/board", "GET"),
+            ("PATCH", &history_path, "GET"),
+            ("GET", "/api/cards", "POST"),
+            ("DELETE", &patch_path, "PATCH"),
+        ] {
+            let rejected = listener.req(wrong_method, path, &permit, "");
+            assert_eq!(rejected.headers["allow"], allowed);
+            rejected.error(405);
+        }
+        assert_eq!(listener.get("/api/board").json(200), snapshot);
+        assert_eq!(listener.get(&history_path).json(200), original_history);
+    }
+
+    assert_eq!(
+        second.write("PATCH", &patch_path, &body).json(200)["revision"],
+        2
+    );
+    drop(second);
+    let history = first.get(&history_path).json(200);
+    assert_eq!(history, h.ok(&["history", &id]));
+    assert_eq!(history["card"]["title"], "Synthetic current title");
+    assert_eq!(history["card"]["column"], "Backlog");
+    assert_eq!(history["card"]["pause"], original_history["card"]["pause"]);
+    assert!(
+        history["revisions"]
+            .to_string()
+            .contains("Synthetic past title")
+    );
+    for key in ["events", "attempts", "products"] {
+        assert_eq!(
+            history[key],
+            json!([]),
+            "unexpected {key} in the disposable card history"
+        );
+    }
+    assert_eq!(h.status()["deployments"], deployments);
+}
+
 const SPEC_OPERATIONS: &str = "/api/spec-operations";
 
 fn supplied_spec() -> Value {

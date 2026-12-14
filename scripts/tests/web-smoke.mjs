@@ -162,6 +162,27 @@ async function exerciseChromium(launch, fixtures) {
       };
     }
     await exercise(launch, fixtures, openTab, 'Playwright Chromium');
+    stage = 'browser credential and deep-link isolation';
+    const routeHash = `#project=${fixtures.child.id}&card=${fixtures.nested.id}`;
+    const independent = await browser.newPage({ routeHash, authenticate: false });
+    try {
+      await independent.getByText(/This session is not authorized/).waitFor();
+      requireThat(await independent.evaluate(() =>
+        !document.querySelector('#detail-title, .history-group') &&
+        !sessionStorage.getItem('pandaemon.web.token') && !localStorage.getItem('pandaemon.web.token')),
+      'An independent tab obtained board history or a credential without the launch link');
+      // Authorize the same deep link locally, then verify only the route survives.
+      await independent.evaluate(hash => { location.hash += `&${hash.slice(1)}`; }, launch.hash);
+      await independent.getByRole('heading', { name: 'Nested fixture', exact: true }).waitFor();
+      await independent.getByRole('button', { name: 'Refresh history', exact: true }).waitFor();
+      requireThat(await independent.evaluate(hash => location.hash === hash && !location.search &&
+        Boolean(sessionStorage.getItem('pandaemon.web.token')) && !localStorage.getItem('pandaemon.web.token'), routeHash),
+      'Launch credential was not stripped from the deep link and confined to session storage');
+      browser.checkRequests();
+      console.log('PASS fresh no-opener tab: no board history without bearer; authenticated deep link strips launch fragment');
+    } finally {
+      await independent.close();
+    }
     stage = 'Playwright Chromium cleanup';
   } finally {
     await browser.close();

@@ -15,13 +15,15 @@ export async function openChromium({ chromeBinary, launch, requireThat, onLocalR
       return onLocalRequest(route);
     });
     return {
-      async newPage() {
+      async newPage({ routeHash = '', authenticate = true } = {}) {
         // No opener: each page has independent session storage in the same context.
         const page = await context.newPage();
         page.setDefaultTimeout(8000);
-        await page.goto(launch.origin);
-        // Deliver the fragment locally; never use it as a Playwright navigation URL.
-        await page.evaluate(hash => { location.hash = hash; }, launch.hash);
+        await page.goto(`${launch.origin}/${routeHash}`);
+        if (authenticate) {
+          // Deliver the credential fragment locally, not as a navigation URL.
+          await page.evaluate(hash => { location.hash = hash; }, launch.hash);
+        }
         return page;
       },
       checkRequests() {
