@@ -263,9 +263,7 @@ fn web_spec_review_round_trip_requires_explicit_approval() {
         &approve_path,
         &json!({"actor":"Fixture reviewer", "review_token":incorrect}).to_string(),
     );
-    assert!(rejected.status >= 400);
-    let status = rejected.status;
-    rejected.error(status);
+    rejected.error(409);
     assert_eq!(web.get(&path).json(200), prepared);
     assert!(
         !h.ok(&["board"])["cards"]
@@ -316,9 +314,7 @@ fn web_spec_review_round_trip_requires_explicit_approval() {
         &format!("{SPEC_OPERATIONS}/{update_id}/approve"),
         &json!({"actor":"Fixture reviewer", "review_token":updated["review_token"]}).to_string(),
     );
-    assert!(rejected.status >= 400);
-    let status = rejected.status;
-    rejected.error(status);
+    rejected.error(409);
     assert_eq!(
         web.get(&format!("{SPEC_OPERATIONS}/{update_id}")).json(200),
         updated

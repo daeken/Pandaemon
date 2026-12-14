@@ -540,6 +540,21 @@ impl Client {
         } else {
             &["operation", "review_token"]
         };
+        // Preserve actionable rejection semantics without forwarding private diagnostics.
+        if reply["ok"] == false {
+            return Err(match reply["error"]["code"].as_str() {
+                Some("stale_review" | "review_mismatch") => Failure(
+                    409,
+                    "The review is stale or does not match. Prepare and review a fresh proposal.",
+                ),
+                Some("approval_conflict") => Failure(
+                    409,
+                    "Approval blocked. Resolve conflicts before preparing a new review.",
+                ),
+                Some("not_found") => Failure(404, "Spec review not found."),
+                _ => SPEC_UNAVAILABLE,
+            });
+        }
         if reply["ok"] != true || reply["repository_evidence"] != SUPPLIED {
             return Err(SPEC_UNAVAILABLE);
         }
