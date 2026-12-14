@@ -735,7 +735,7 @@ function openSpecCreate(project) {
     } catch (error) {
       if (!active()) return;
       // An interrupted or malformed response may hide a successful prepare.
-      if (error instanceof ApiError) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
         attempted = submit.disabled = false;
         message.textContent = `Could not confirm preparation. ${specError(error)} Check the project board before resubmitting.`;
       } else {
