@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod promotion;
 pub mod provider;
 pub mod releases;
+pub mod repo_snapshot;
 pub mod resume_integration;
 pub mod runner;
 pub mod runtime;
