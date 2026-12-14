@@ -26,6 +26,7 @@ pub mod runner;
 pub mod runtime;
 pub mod self_deploy;
 mod snapshot;
+pub mod spec_discovery;
 pub mod spec_intake;
 pub mod spec_markdown;
 pub mod supervisor;
