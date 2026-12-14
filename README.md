@@ -38,6 +38,8 @@ Open the printed local URL in a private browser window. **Keep the launch URL pr
 
 The browser uses the same cards as the CLI and Mac app. Use a current server for editing; rebuilding the CLI alone does not upgrade the running server. The browser does not start development or deploy code.
 
+To prepare a board review from a pinned local Markdown spec, see [offline spec intake](docs/spec-intake.md). Generating the inputs does not write to the board.
+
 ### Ordinary card content
 
 `add` and `update` accept `--description VALUE` and repeatable `--acceptance-check VALUE`. Quote shell arguments to preserve spaces and newlines; use `--description=VALUE` or `--acceptance-check=VALUE` for a value that starts with `-`. For example:
