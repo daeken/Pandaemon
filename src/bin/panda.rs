@@ -2,6 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use pandaemon::{auth, local, protocol::Request, releases, runtime::GUARDED_FEATURE_OP};
 use serde_json::{Value, json};
+
+#[path = "panda/web.rs"]
+mod web;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -80,6 +83,8 @@ enum Action {
     Workspace(LocalWorkspace),
     /// Show the board.
     Board,
+    /// Serve a private, loopback-only board and card editor until stopped.
+    Web,
     /// Plan a new reviewed feature. Reuse its ID to retrieve the same cards.
     Feature {
         #[arg(long)]
@@ -585,6 +590,7 @@ fn main() -> Result<()> {
             },
         )?,
         Action::Board => local::board(&home, Request::Board)?,
+        Action::Web => return web::serve(&home),
         Action::Feature {
             id,
             title,
