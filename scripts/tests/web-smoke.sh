@@ -1,12 +1,24 @@
 #!/bin/bash
 # Run only with locally built binaries; no build, installer, worker, or downloads.
 set -euo pipefail
-if [[ $# != 1 || $(/usr/bin/uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]]; then
-    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY' >&2
+if [[ $(/usr/bin/uname -s) != Darwin || ! -x /usr/bin/sandbox-exec ]] ||
+    ! { [[ $# == 1 ]] || [[ $# == 4 && $2 == --spec ]]; }; then
+    echo 'usage (macOS): bash scripts/tests/web-smoke.sh BIN_DIRECTORY [--spec PLAYWRIGHT_MODULES HEADLESS_SHELL]' >&2
     exit 2
 fi
 node=${WEB_SMOKE_NODE:-$(command -v node || true)}
 chrome=${WEB_SMOKE_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
+mode=ordinary
+if [[ $# == 4 ]]; then
+    mode=spec
+    modules=$(cd "$3" && pwd -P)
+    shell_binary=$4
+    if [[ $shell_binary != /* || ! -x $shell_binary || ! -f $modules/playwright/package.json || ! -f $modules/playwright-core/package.json ]]; then
+        echo 'Supply existing Playwright modules and an absolute Chromium headless-shell path.' >&2
+        exit 2
+    fi
+    chrome=$shell_binary
+fi
 if [[ $node != /* || $chrome != /* || ! -x $node || ! -x $chrome ]]; then
     echo 'Install nothing: supply absolute paths to existing Node and Chrome binaries.' >&2
     exit 2
@@ -39,10 +51,23 @@ for name in panda panda-server panda-supervisor; do
     /bin/cp -L "$bin/$name" "$root/bin/$name"
 done
 /bin/cp "$scripts"/web-smoke{,-chrome}.mjs "$root/"
+if [[ $mode == spec ]]; then
+    mkdir "$root/node_modules"
+    /bin/cp -RL "$modules"/{playwright,playwright-core} "$root/node_modules/"
+    /bin/cp -RL "$(dirname "$shell_binary")" "$root/chromium"
+    chrome="$root/chromium/${shell_binary##*/}"
+    /bin/cp "$scripts/web-smoke-spec.mjs" "$root/"
+fi
 cd "$root"
 # Chrome needs its private profile plus a filesystem-only singleton socket in
 # the macOS per-user temp directory. No background network or remote peer can
 # bypass the inherited loopback-only OS policy, including non-CDP traffic.
+# The intake reader uses a mode-0700 tempfile directory in fixed /tmp,
+# deliberately ignoring TMPDIR. Allow only that temporary name shape.
+intake_scratch=
+if [[ $mode == spec ]]; then
+    intake_scratch='(require-not (regex #"^(/private)?/tmp/[.]tmp[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9](/|$)"))'
+fi
 policy='(version 1)
     (allow default)
     (deny network*)
@@ -52,10 +77,11 @@ policy='(version 1)
     (allow network-bind (local unix-socket (subpath (param "USER_TMP"))))
     (deny file-read* (subpath (param "REAL_HOME")))
     (deny file-write* (require-all (require-not (subpath (param "RUN")))
-        (require-not (subpath (param "USER_TMP"))) (require-not (literal "/dev/null"))))'
+        (require-not (subpath (param "USER_TMP"))) (require-not (literal "/dev/null")) '
+policy+="$intake_scratch))"
 /usr/bin/env -i HOME="$root/home" CFFIXED_USER_HOME="$root/home" TMPDIR="$root/tmp/" \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
     /usr/bin/sandbox-exec -D "RUN=$root" -D "REAL_HOME=$operator_home" -D "USER_TMP=$user_tmp" \
-    -p "$policy" "$node" "$root/web-smoke.mjs" "$root" "$chrome" &
+    -p "$policy" "$node" "$root/web-smoke.mjs" "$root" "$chrome" "$mode" &
 driver=$!
 wait "$driver"

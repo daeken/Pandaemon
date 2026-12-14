@@ -22,3 +22,19 @@ A passing run proves:
 - No Actor is supplied on fresh authentication in an independent tab. The last successful author survives reload in the same tab, unsaved author edits do not replace it, and changing the field results in the new CLI attribution.
 
 This is a disposable workflow smoke test, not a complete browser compatibility, accessibility, or security audit.
+
+## Spec intake and approval in Playwright
+
+With the same offline-built binaries, an **existing** Playwright installation and its Chromium headless shell, run:
+
+```sh
+bash scripts/tests/web-smoke.sh target/debug --spec \
+  /absolute/path/to/node_modules \
+  /absolute/path/to/chromium_headless_shell-*/chrome-headless-shell-mac-arm64/chrome-headless-shell
+```
+
+Substitute the path to one specific executable. The modules directory must contain `playwright` and `playwright-core`. The wrapper copies only those tooling packages and the shell's executable directory to the private run; it does not install or download anything. This mode uses the same disposable supervisor, loopback bridge and inherited OS sandbox. Playwright additionally restricts requests to the exact bridge origin. The platform's intake reader creates its own mode-0700 scratch directory in `/tmp`, so the spec mode allows writes under that temporary filename pattern as well as under the normal run paths.
+
+The smoke test builds a synthetic packed repository with no remote, changes its working tree after each pin, runs the real `panda spec-intake outline` and `prepare`, and imports the unmodified preparation output through the browser file chooser. It checks wrong-project and wrong-kind rejection without a request, nested rows and unverified evidence before approval, independent CLI readback, stale bound-card revision (HTTP 409 with no changes), a fresh incremental approval with preserved local edits and removed work, an identical rerun with no requirement-card writes, and a visible three-way conflict with no approval button. It also intentionally drops one genuine successful prepare reply: CLI readback finds one pending review, while the browser disables resubmission until the operator checks the board.
+
+End-to-end spec smoke passed on `b96a069`. The earlier `3d81ce7` returned a generic 503 for a stale approval even though the server rejected it atomically; `b96a069` returned the actionable 409. This proof does not exercise optional citation discovery or live data.

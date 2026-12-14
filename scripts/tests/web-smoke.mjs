@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Chrome, SmokeError } from './web-smoke-chrome.mjs';
 
-const [, , root, chromeBinary] = process.argv;
+const [, , root, chromeBinary, mode] = process.argv;
 const home = join(root, 'board');
 const bin = name => join(root, 'bin', name);
 const run = promisify(execFile);
@@ -33,13 +33,18 @@ async function until(label, test, limitMs = 12_000) {
   } while (Date.now() < deadline);
   throw new SmokeError(`Timed out waiting for ${label}`);
 }
-async function cli(action, ...args) {
+async function cliOutput(action, ...args) {
   try {
     const { stdout } = await run(bin('panda'), ['--home', home, action, ...args.map(String)], {
       timeout: 12_000, maxBuffer: 2 * 1024 * 1024,
     });
-    return JSON.parse(stdout);
+    return stdout;
   } catch { throw new SmokeError(`Private CLI command failed: ${action}`); }
+}
+async function cli(action, ...args) {
+  const output = await cliOutput(action, ...args);
+  try { return JSON.parse(output); }
+  catch { throw new SmokeError(`Invalid CLI reply: ${action}`); }
 }
 function start(name, args, stdout = 'ignore') {
   const child = spawn(bin(name), args, { detached: true, stdio: ['ignore', stdout, 'ignore'] });
@@ -274,8 +279,15 @@ try {
   const launch = await launchLink();
   stage = 'bounded no-credential HTTP bridge readiness';
   await preflightBridge(launch.origin);
-  stage = 'Chrome pipe startup';
-  await exercise(launch, fixtures);
+  if (mode === 'spec') {
+    stage = 'Playwright spec smoke startup';
+    const { exerciseSpec } = await import('./web-smoke-spec.mjs');
+    await exerciseSpec({ root, chromeBinary, launch, cli, cliOutput, fixtures, requireThat,
+      setStage: value => { stage = value; requireThat(!interrupted, 'Interrupted'); } });
+  } else {
+    stage = 'Chrome pipe startup';
+    await exercise(launch, fixtures);
+  }
   stage = 'cleanup';
 } catch (error) {
   // Never print arbitrary exception objects, URLs, subprocess output or CDP data.
