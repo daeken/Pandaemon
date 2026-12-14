@@ -80,30 +80,43 @@ export class Chrome {
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });
     const send = (method, params) => this.send(method, params, sessionId);
     const statuses = [];
-    let blocked = false;
+    let unexpectedRequest = false;
     let gateError = false;
     this.on('Fetch.requestPaused', message => {
       if (message.sessionId !== sessionId) return;
       const { requestId, request } = message.params;
       const allowed = URL.canParse(request.url) && new URL(request.url).origin === origin;
-      if (!allowed) blocked = true;
+      if (!allowed) unexpectedRequest = true;
       send(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', allowed
         ? { requestId } : { requestId, errorReason: 'BlockedByClient' }).catch(() => { gateError = true; });
+    });
+    let requests = 0;
+    this.on('Network.requestWillBeSent', message => {
+      if (message.sessionId !== sessionId) return;
+      const url = message.params.request.url;
+      if (URL.canParse(url) && new URL(url).origin === origin) requests++;
+      else unexpectedRequest = true;
     });
     this.on('Network.responseReceived', message => {
       if (message.sessionId === sessionId) statuses.push(message.params.response.status);
     });
     await send('Page.enable');
     await send('Network.enable');
-    await send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
     return {
       statuses,
+      restrictRequests: () => send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }),
       checkRequests() {
-        if (blocked || gateError) throw new SmokeError('Unexpected request outside the disposable web origin or Chrome request-gate error');
+        if (unexpectedRequest || gateError) throw new SmokeError('Unexpected request outside disposable origin or Chrome request-gate failure');
       },
       async navigate(url) {
         if (new URL(url).origin !== origin) throw new SmokeError('Navigation outside the disposable web origin');
-        if ((await send('Page.navigate', { url })).errorText) throw new SmokeError('Chrome navigation failed');
+        let result;
+        try { result = await send('Page.navigate', { url }); }
+        catch (error) {
+          if (error.message !== 'Chrome timed out: Page.navigate') throw error;
+          throw new SmokeError(`Chrome navigation timed out (${requests} requests, ${statuses.length} responses)`);
+        }
+        if (result.errorText) throw new SmokeError('Chrome navigation failed');
       },
       reload: async () => {
         // Wait for a new top-level document, not just acknowledgement of Page.reload.

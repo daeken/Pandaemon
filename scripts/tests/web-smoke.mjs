@@ -104,11 +104,31 @@ const winner = { title: 'Concurrent CLI winner', description: `Concurrent edit\n
 const staleDraft = 'Browser draft made before the concurrent edit';
 const sameList = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
+async function preflightBridge(origin) {
+  try {
+    const response = await fetch(`${origin}/style.css`, { redirect: 'error', signal: AbortSignal.timeout(3_000) });
+    const body = await response.text();
+    requireThat(response.ok && response.headers.get('content-type')?.startsWith('text/css') && body.length > 0,
+      'Unexpected response from private HTTP bridge');
+  } catch {
+    throw new SmokeError('Private HTTP bridge did not serve the unauthenticated stylesheet within three seconds');
+  }
+}
+async function warmTab(origin) {
+  stage = 'Chrome unauthenticated same-origin preflight (HTTP bridge ready)';
+  const target = await chrome.tab(origin);
+  await target.navigate(`${origin}/style.css`);
+  await until('Chrome public stylesheet HTTP 200', () => target.statuses.includes(200));
+  target.checkRequests();
+  await target.restrictRequests();
+  return target;
+}
+
 async function exercise(launch, { child, nested }) {
   chrome = new Chrome(chromeBinary, join(root, 'profile'));
   const version = (await chrome.send('Browser.getVersion')).product;
   requireThat(/^Chrome\/[0-9.]+$/.test(version), 'Unexpected browser product');
-  const tab = await chrome.tab(launch.origin);
+  const tab = await warmTab(launch.origin);
   const waitText = (selector, value, label) => until(label, () => tab.evaluate((s, v) => document.querySelector(s)?.textContent === v, selector, value));
   const visible = selector => tab.evaluate(s => Boolean(document.querySelector(s)?.getClientRects().length), selector);
   const action = (scope, text, tag = 'button') => tab.click(`${scope} ${tag}`, text);
@@ -234,10 +254,10 @@ async function exercise(launch, { child, nested }) {
   tab.checkRequests();
   console.log('PASS HTTP 409 stale draft, no overwrite, explicit recovery and exact CLI revision attribution');
 
-  stage = 'fresh authentication Actor isolation';
   // No opener: same browser profile, same origin, independent authenticated tab.
   // This catches storage shared across tabs, not merely cross-port isolation.
-  const fresh = await chrome.tab(launch.origin);
+  const fresh = await warmTab(launch.origin);
+  stage = 'fresh authentication Actor isolation';
   await fresh.navigate(launch.href);
   await until('separately authenticated board', () => fresh.evaluate(title => document.querySelector('#view h1')?.textContent === title, project));
   await fresh.click('.board-header .board-tools button', 'New request');
@@ -252,6 +272,9 @@ try {
   const fixtures = await setup();
   stage = 'private web startup';
   const launch = await launchLink();
+  stage = 'bounded no-credential HTTP bridge readiness';
+  await preflightBridge(launch.origin);
+  stage = 'Chrome pipe startup';
   await exercise(launch, fixtures);
   stage = 'cleanup';
 } catch (error) {
