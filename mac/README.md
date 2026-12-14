@@ -26,6 +26,14 @@ Reviewed features keep their saved column. On the tile, board header and in deta
 
 The empty state offers **Bootstrap Pandaemon** when the local CLI supports `bootstrap`; the board continues to poll while the initial release starts. History, answers and deployment status show summaries, with full JSON available in a disclosure. If an older CLI does not support a command, the app displays its error. The client is a local, single-user development build. It does not install a login job.
 
+## Inspect recorded history
+
+In **History**, review and verification outcomes are read from the returned products, not inferred from a card’s Done column. Each input and output has its own disclosure and provenance. Expand a row to select and copy the complete available content. When structured JSON has been reformatted, **Original payload** retains the recorded text; **Full product record** includes other fields such as criteria and pinned inputs. **Full JSON** shows the CLI response. The input section is a deduplicated collection of transitive inputs; its order does not imply a link to any one output.
+
+History distinguishes a failed read, unsupported or missing data, and server-reported omissions from an empty result. **Refresh history** retries the read; it cannot recover entries omitted from a bounded response.
+
+The offline `HistoryEvidenceTests` host the production history views and exercise native selection and copy serialization. For a manual end-to-end check on macOS, use a disposable fixture with multiple inputs and outputs and long successful and adverse results. Expand just one entry at a time, select the text and press Command-C, and compare the pasted content, original payload and provenance with the raw response. Confirm the other entries can still be expanded independently and that activity, attempts, revisions, recorded answers and release receipts remain accessible.
+
 ## Prepare reviewed development from a request
 
 From an ordinary card’s details, open **Reviewed development guide…**. The guide uses the saved revision, not unsaved drafts, and prepares literal commands for macOS Terminal (zsh or Bash). It never runs them. This path supports only the authoritative public `daeken/Pandaemon` checkout on `main`; do not use it for a fork or another project. Follow the in-app prerequisite checks for the matching CLI/server, credentials, checkout and pinned base.

@@ -61,9 +61,9 @@ struct CardDetail: View {
                         Divider()
                         Picker("Detail", selection: $tab) { Text("History").tag(0); Text("Ask").tag(1) }.pickerStyle(.segmented)
                         if tab == 0 {
+                            Button("Refresh history") { store.loadHistory(card.id) }.disabled(store.detailLoading)
                             if store.detailLoading { ProgressView() }
-                            else if store.history.hasPrefix("History unavailable:") { Text(store.history).foregroundColor(.secondary).textSelection(.enabled) }
-                            else if store.history.isEmpty { Text("No history available.").foregroundColor(.secondary) }
+                            else if let error = store.historyError { BoardDisplayText(error, color: .secondaryLabelColor, selectable: true) }
                             else { HistoryView(raw: store.history, home: store.releaseLogHome).id(card.id) }
                         } else {
                             Text("Ask this card about its work").font(.subheadline)

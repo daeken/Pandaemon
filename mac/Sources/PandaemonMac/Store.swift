@@ -12,6 +12,7 @@ final class Store: ObservableObject {
     @Published var busy = false
     @Published var loading = false
     @Published var history = ""
+    @Published var historyError: String?
     @Published var answer = ""
     @Published var status = ""
     @Published var detailLoading = false
@@ -31,7 +32,7 @@ final class Store: ObservableObject {
         self.loadBoard = loadBoard ?? { try cli.board() }
         self.runMutation = runMutation ?? { try cli.run($0) }
         self.boardQueue = boardQueue
-        self.readHistory = readHistory ?? { try cli.formattedJSON(["history", String($0)]) }
+        self.readHistory = readHistory ?? { String(decoding: try cli.run(["history", String($0)]), as: UTF8.self) }
     }
 
     private func apply(_ board: Board) {
@@ -111,9 +112,9 @@ final class Store: ObservableObject {
         }
     }
 
-    func open(_ id: Int) { currentID = id; selectedID = nil; history = ""; answer = "" }
+    func open(_ id: Int) { currentID = id; selectedID = nil; history = ""; historyError = nil; answer = "" }
     func select(_ id: Int) {
-        selectedID = id; history = ""; answer = ""
+        selectedID = id; history = ""; historyError = nil; answer = ""
         if let card = selected { beginContent(card) }
         loadHistory(id)
     }
@@ -122,13 +123,17 @@ final class Store: ObservableObject {
         detailGeneration += 1
         let generation = detailGeneration
         detailLoading = true
+        historyError = nil
         let readHistory = readHistory
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try readHistory(id) }
             DispatchQueue.main.async {
                 guard self.detailGeneration == generation, self.selectedID == id else { return }
                 self.detailLoading = false
-                switch result { case .success(let text): self.history = text; case .failure(let error): self.history = "History unavailable: \(error.localizedDescription)" }
+                switch result {
+                case .success(let text): self.history = text; self.historyError = nil
+                case .failure(let error): self.history = ""; self.historyError = "History unavailable: \(error.localizedDescription)"
+                }
             }
         }
     }

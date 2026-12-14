@@ -25,38 +25,47 @@ struct JSONSnapshot {
 
 struct RawDisclosure: View {
     let raw: String
+    @State private var expanded: Bool
+    init(raw: String, initiallyExpanded: Bool = false) {
+        self.raw = raw
+        _expanded = State(initialValue: initiallyExpanded)
+    }
     var body: some View {
-        DisclosureGroup("Full JSON") {
-            Text(raw).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        }.font(.caption)
+        DisclosureGroup(isExpanded: $expanded) {
+            BoardDisplayText(raw, style: .caption1, selectable: true, monospaced: true).frame(maxWidth: .infinity, alignment: .leading)
+        } label: { Text("Full JSON") }.font(.caption)
     }
 }
 
 struct HistoryView: View {
     let raw: String
     let home: String?
+    var initiallyExpanded = false
     var body: some View {
-        let data = JSONSnapshot(raw)
-        let events = data.array("events")
-        let products = data.array("products")
-        let inputs = data.array("input_products")
-        let revisions = data.array("revisions")
-        let attempts = data.array("attempts")
+        let evidence = HistoryEvidence(raw: raw)
+        let events = evidence.records("events")
+        let products = evidence.outputs
+        let inputs = evidence.inputs
+        let revisions = evidence.records("revisions")
+        let attempts = evidence.records("attempts")
         VStack(alignment: .leading, spacing: 14) {
-            if events.isEmpty && products.isEmpty && revisions.isEmpty && attempts.isEmpty { Text("No recorded history yet.").foregroundColor(.secondary) }
+            ForEach(Array(evidence.notices.enumerated()), id: \.offset) { _, notice in
+                BoardDisplayText("⚠ " + notice, style: .callout, color: .systemOrange, selectable: true)
+            }
+            if evidence.isEmpty { BoardDisplayText("No recorded history yet.", color: .secondaryLabelColor) }
             if !events.isEmpty {
                 sectionTitle("Activity", count: events.count)
                 ForEach(Array(events.enumerated()).reversed(), id: \.offset) { _, event in
-                    EventRow(event: event, home: home)
+                    EventRow(event: event, home: home, initiallyExpanded: initiallyExpanded)
                 }
             }
             if !products.isEmpty {
                 sectionTitle("Outputs", count: products.count)
-                ForEach(Array(products.enumerated()), id: \.offset) { _, product in ProductRow(product: product) }
+                ForEach(Array(products.enumerated()), id: \.offset) { _, product in ProductRow(product: product, initiallyExpanded: initiallyExpanded) }
             }
             if !inputs.isEmpty {
                 sectionTitle("Input provenance", count: inputs.count)
-                ForEach(Array(inputs.enumerated()), id: \.offset) { _, product in ProductRow(product: product) }
+                ForEach(Array(inputs.enumerated()), id: \.offset) { _, product in ProductRow(product: product, initiallyExpanded: initiallyExpanded) }
             }
             if !attempts.isEmpty {
                 sectionTitle("Attempts", count: attempts.count)
@@ -64,7 +73,7 @@ struct HistoryView: View {
                     let worker = JSONSnapshot.string(attempt["worker"]) ?? "Unknown worker"
                     let generation = JSONSnapshot.string(attempt["generation"]) ?? "?"
                     let ended = (attempt["ended"] as? Bool) == true
-                    Text("Attempt \(generation) · \(worker) · \(ended ? "ended" : "active")").font(.callout)
+                    BoardDisplayText("Attempt \(generation) · \(worker) · \(ended ? "ended" : "active")", style: .callout)
                 }
             }
             if !revisions.isEmpty {
@@ -73,16 +82,14 @@ struct HistoryView: View {
                     let card = JSONSnapshot.fields(revision["card"])
                     let attribution = JSONSnapshot.fields(revision["attribution"])
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Revision \(JSONSnapshot.string(card["revision"]) ?? "?") · \(JSONSnapshot.string(card["title"]) ?? "Card")").font(.callout.bold())
+                        BoardDisplayText("Revision \(JSONSnapshot.string(card["revision"]) ?? "?") · \(JSONSnapshot.string(card["title"]) ?? "Card")", style: .callout)
                         Text("\(JSONSnapshot.string(attribution["actor"]) ?? "Unknown actor") · \(JSONSnapshot.string(card["column"]) ?? "Unknown state") · \(JSONSnapshot.string(card["pause"]) ?? "Unknown priority")").font(.caption).foregroundColor(.secondary)
                         if let reason = JSONSnapshot.string(attribution["reason"]) { Text(reason).font(.caption) }
                         if let origin = JSONSnapshot.string(attribution["origin"]) { Text("Origin: \(origin)").font(.caption).foregroundColor(.secondary) }
                     }
                 }
             }
-            let truncated = JSONSnapshot.fields(data.object["truncated"])
-            if !truncated.isEmpty { Text("Some older history was omitted by the server.").font(.caption).foregroundColor(.secondary) }
-            RawDisclosure(raw: raw)
+            RawDisclosure(raw: raw, initiallyExpanded: initiallyExpanded)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private func sectionTitle(_ title: String, count: Int) -> some View {
@@ -93,6 +100,12 @@ struct HistoryView: View {
 struct EventRow: View {
     let event: [String: Any]
     let home: String?
+    @State private var answerExpanded: Bool
+    init(event: [String: Any], home: String?, initiallyExpanded: Bool = false) {
+        self.event = event
+        self.home = home
+        _answerExpanded = State(initialValue: initiallyExpanded)
+    }
     var body: some View {
         let input = event["input"] as? [String: Any] ?? event
         let payload = JSONSnapshot.fields(input["payload"])
@@ -100,10 +113,10 @@ struct EventRow: View {
         let actor = JSONSnapshot.string(input["actor"]) ?? "Unknown actor"
         let text = JSONSnapshot.string(payload["question"]) ?? JSONSnapshot.string(payload["answer"]) ?? JSONSnapshot.string(payload["summary"]) ?? JSONSnapshot.string(payload["text"]) ?? JSONSnapshot.string(payload["message"])
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(kind.replacingOccurrences(of: "_", with: " ").capitalized) · \(actor)").font(.callout.bold())
+            BoardDisplayText("\(kind.replacingOccurrences(of: "_", with: " ").capitalized) · \(actor)", style: .callout)
             if JSONSnapshot.string(input["conversation_id"])?.hasPrefix("fork:") == true,
                payload["answer"] is String {
-                DisclosureGroup("Recorded answer") { AnswerPayloadView(payload: payload) }
+                DisclosureGroup(isExpanded: $answerExpanded) { AnswerPayloadView(payload: payload) } label: { Text("Recorded answer") }
             } else if let text {
                 Text(JSONSnapshot.short(text)).font(.callout).textSelection(.enabled)
             }
@@ -119,15 +132,43 @@ struct EventRow: View {
 }
 
 struct ProductRow: View {
-    let product: [String: Any]
+    let product: HistoryProduct
+    @State private var expanded: Bool
+    @State private var originalExpanded: Bool
+    init(product: HistoryProduct, initiallyExpanded: Bool = false) {
+        self.product = product
+        _expanded = State(initialValue: initiallyExpanded)
+        _originalExpanded = State(initialValue: initiallyExpanded)
+    }
     var body: some View {
-        let title = JSONSnapshot.string(product["name"]) ?? "Output"
-        let creator = JSONSnapshot.string(product["creator"]) ?? "Unknown creator"
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.callout.bold())
-            Text("\(JSONSnapshot.string(product["kind"]) ?? "product") · \(creator) · revision \(JSONSnapshot.string(product["revision"]) ?? "?")").font(.caption).foregroundColor(.secondary)
-            if let card = JSONSnapshot.string(product["card_id"]) { Text("Produced by card #\(card)").font(.caption).foregroundColor(.secondary) }
-            if let payload = JSONSnapshot.string(product["payload"]) { Text(JSONSnapshot.short(payload)).font(.caption).textSelection(.enabled) }
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                BoardDisplayText(product.provenance, style: .caption1, selectable: true)
+                if let state = product.contentState { Text(verbatim: state).foregroundColor(.secondary) }
+                if let content = product.formatted {
+                    Text("Complete available content").font(.caption.bold())
+                    BoardDisplayText(content, style: .caption1, selectable: true, monospaced: true).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let original = product.original {
+                    DisclosureGroup(isExpanded: $originalExpanded) {
+                        BoardDisplayText(original, style: .caption1, selectable: true, monospaced: true).frame(maxWidth: .infinity, alignment: .leading)
+                    } label: { Text("Original payload") }
+                }
+                if let rawRecord = product.rawRecord {
+                    DisclosureGroup("Full product record") {
+                        BoardDisplayText(rawRecord, style: .caption1, selectable: true, monospaced: true).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                BoardDisplayText(product.heading, style: .callout)
+                if let outcome = product.outcome {
+                    BoardDisplayText(outcome, style: .headline, color: .controlAccentColor)
+                } else if let notice = product.outcomeNotice {
+                    BoardDisplayText(notice, style: .caption1, color: .secondaryLabelColor)
+                }
+            }
         }
     }
 }
