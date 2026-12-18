@@ -157,6 +157,12 @@ The native worker uses Pandaemon’s OpenAI subscription login and bounded workt
 
 `panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings. DeepSeek and Jev require explicit requests and can incur charges. Keep credentials out of card text, prompts, scripts, logs and deliverables.
 
+For direct OpenAI requests, set `model` to `gpt-6.3-astra` or `gpt-6.1-terra`. Omitting it keeps Terra; unknown names are rejected. This selection applies only to that invocation, not development workers. DeepSeek uses `deepseek-flash`, the provider’s [current Flash alias](https://api-docs.deepseek.com/updates/).
+
+```sh
+printf '%s\n' '{"model":"gpt-6.3-astra","prompt":"Reply with OK."}' | panda invoke openai
+```
+
 ### External workers
 
 The same board can be worked from an existing agent session without handing it provider keys. A trusted operator can claim one assignment, keep its opaque ticket outside the worktree, and send the returned public JSON to that worker.

@@ -205,7 +205,16 @@ struct Prepared {
     header: String,
     body: Value,
 }
-fn prepare_openai(secrets: &Path, instructions: &str, input: &[Value]) -> Result<Prepared> {
+const TERRA: &str = "gpt-6.1-terra";
+const ASTRA: &str = "gpt-6.3-astra";
+const FLASH: &str = "deepseek-flash";
+
+fn prepare_openai(
+    secrets: &Path,
+    model: &str,
+    instructions: &str,
+    input: &[Value],
+) -> Result<Prepared> {
     let auth = openai(secrets)?.ok_or_else(|| anyhow::anyhow!("OpenAI is not connected"))?;
     ensure!(
         scope_ok(&auth) && current(&auth),
@@ -218,7 +227,7 @@ fn prepare_openai(secrets: &Path, instructions: &str, input: &[Value]) -> Result
     Ok(Prepared {
         url: OPENAI,
         header: format!("Authorization: Bearer {token}"),
-        body: json!({"model":"gpt-6.1-terra","instructions":instructions,"input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}}),
+        body: json!({"model":model,"instructions":instructions,"input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}}),
     })
 }
 
@@ -226,8 +235,15 @@ fn prepare(secrets: &Path, provider: &str, input: &Value) -> Result<Prepared> {
     match provider {
         "openai" => {
             let prompt = text_field(input, "prompt", MAX_BODY)?;
+            let model = match input.get("model") {
+                None => TERRA,
+                Some(Value::String(name)) if name == ASTRA => ASTRA,
+                Some(Value::String(name)) if name == TERRA => TERRA,
+                _ => anyhow::bail!("expected gpt-6.1-terra or gpt-6.3-astra"),
+            };
             prepare_openai(
                 secrets,
+                model,
                 "Answer the user's request.",
                 &[
                     json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}),
@@ -241,7 +257,7 @@ fn prepare(secrets: &Path, provider: &str, input: &Value) -> Result<Prepared> {
             Ok(Prepared {
                 url: DEEPSEEK,
                 header: format!("x-api-key: {key}"),
-                body: json!({"model":"deepseek-flash","max_tokens":32000,"messages":[{"role":"user","content":prompt}],"output_config":{"effort":"xhigh"},"stream":false}),
+                body: json!({"model":FLASH,"max_tokens":32000,"messages":[{"role":"user","content":prompt}],"output_config":{"effort":"xhigh"},"stream":false}),
             })
         }
         "jev" => {
@@ -476,8 +492,8 @@ pub(crate) fn worker_openai(
             ProviderFailure::Credentials
         );
     }
-    let prepared =
-        prepare_openai(secrets, instructions, input).map_err(|_| ProviderFailure::Credentials)?;
+    let prepared = prepare_openai(secrets, TERRA, instructions, input)
+        .map_err(|_| ProviderFailure::Credentials)?;
     let token = prepared
         .header
         .strip_prefix("Authorization: Bearer ")
@@ -753,6 +769,24 @@ mod tests {
         )?;
         assert_eq!(o.url, OPENAI);
         assert_eq!(o.body["model"], "gpt-6.1-terra");
+        for model in ["gpt-6.3-astra", "gpt-6.1-terra"] {
+            let selected = prepare(dir.path(), "openai", &json!({"prompt":"x","model":model}))?;
+            assert_eq!(selected.body["model"], model);
+            assert_eq!(selected.url, OPENAI);
+            assert_eq!(selected.body["reasoning"]["effort"], "xhigh");
+        }
+        for model in [
+            Value::Null,
+            json!(42),
+            json!("unknown"),
+            json!("deepseek-flash"),
+        ] {
+            assert!(prepare(dir.path(), "openai", &json!({"prompt":"x","model":model})).is_err());
+        }
+        assert_eq!(
+            prepare(dir.path(), "deepseek", &json!({"prompt":"x"}))?.body["model"],
+            "deepseek-flash"
+        );
         assert_eq!(o.body["reasoning"]["effort"], "xhigh");
         assert_eq!(
             curl_config(&o)?
