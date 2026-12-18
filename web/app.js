@@ -102,6 +102,7 @@ let detached = [];
 let readOnly = false;
 let boardRequest = 0;
 let lastRoute;
+let editingDraft;
 let projects, view, status, refresh, editor, specReviewDialog;
 
 function indexBoard(board) {
@@ -122,7 +123,7 @@ function indexBoard(board) {
     }
   }
 }
-const isContainer = card => card.kind === 'project' || children.has(card.id) || card.total_children > 0;
+const isContainer = card => card.parent_id === null || card.kind === 'project' || children.has(card.id) || card.total_children > 0;
 function ancestry(card) {
   const result = [];
   const seen = new Set();
@@ -138,10 +139,15 @@ function readRoute() {
   const selectedId = idParam(params.get('card'));
   const selected = cards.get(selectedId);
   const projectId = idParam(params.get('project'));
-  const defaultProject = (roots.find(isContainer) ?? roots[0])?.id ?? null;
-  const project = params.get('project') === 'all' ? 'all' :
-    projectId ?? (selected ? (cards.has(selected.parent_id) ? selected.parent_id : 'all') : defaultProject);
-  return { project, selectedId, selected };
+  const defaultProject = (roots.find(card => card.id === 1 && card.parent_id === null) ?? roots.find(isContainer) ?? roots[0])?.id ?? null;
+  const cardBoard = selected?.parent_id === null ? selected.id : cards.has(selected?.parent_id) ? selected.parent_id : 'all';
+  const project = params.get('project') === 'all' ? 'all' : projectId ?? (selectedId == null ? defaultProject : cardBoard);
+  // A scoped detail link is for this board or one of its immediate children.
+  // Don't fetch history (or offer editing/review) for a mismatched ID pair.
+  const outOfScope = selectedId != null && (project === 'all'
+    ? cards.has(selected?.parent_id)
+    : !cards.has(project) || !selected || (selected.id !== project && selected.parent_id !== project));
+  return { project, selectedId: outOfScope ? null : selectedId, selected: outOfScope ? null : selected, outOfScope };
 }
 function setStatus(text, warning = false) {
   status.textContent = text;
@@ -169,7 +175,7 @@ async function refreshBoard(message, focus = false) {
 function renderProjects(project) {
   const list = el('ul', 'project-list');
   const rootId = cards.has(project) ? ancestry(cards.get(project))[0]?.id : null;
-  for (const [id, text] of [['all', 'Top level'], ...roots.filter(isContainer).map(card => [card.id, card.title])]) {
+  for (const [id, text] of [['all', 'Top level'], ...roots.map(card => [card.id, card.title])]) {
     const link = routeLink(text, id, null, 'project-link');
     if (project === id || rootId === id) {
       link.classList.add('current');
@@ -258,6 +264,7 @@ function render(focus = false) {
   if (omitted > 0) content.append(el('p', 'notice', `Partial board: ${omitted} ${omitted === 1 ? 'card was' : 'cards were'} omitted by the server. Counts in the columns include only visible cards.`));
   if (readOnly) content.append(el('p', 'notice read-only-notice', 'This server does not support browser authoring. You can still browse the board and inspect available history.'));
   view.replaceChildren(header, content);
+  if (route.outOfScope) content.append(el('p', 'notice', 'This card is not on the selected board in the current snapshot. Open its own board to see its details.'));
   let detailHeading;
   if (selectedId != null) {
     const detail = inspector(route);
@@ -409,11 +416,12 @@ function openEditor(card, create) {
       revision: card.revision, column: 'backlog', actor, label: card.title, message: '' };
     drafts.set(key, draft);
   }
-  if (!create && card.revision !== draft.revision && !draft.uncertain) {
+  if (!create && card.revision !== draft.revision && !draft.uncertain && !draft.saving) {
     draft.conflict = true;
     draft.current = editable(card) && card.revision > draft.revision ? card : null;
     draft.message = 'This card has changed since the draft started. Your draft is intact.';
   }
+  editingDraft = draft;
   renderEditor(draft);
   editor.showModal();
   editor.querySelector('input[name="title"]').focus();
@@ -528,11 +536,12 @@ function renderEditor(draft) {
   const discard = button('Discard draft', () => { drafts.delete(draft.key); editor.close(); });
   const submit = el('button', 'button primary', draft.create ? 'Create request' : 'Save changes');
   submit.type = 'submit';
-  submit.disabled = Boolean(draft.conflict || draft.uncertain || readOnly);
+  submit.disabled = Boolean(draft.conflict || draft.uncertain || readOnly || draft.saving);
+  dataFields.disabled = close.disabled = discard.disabled = Boolean(draft.saving);
   form.append(dataFields, message, conflict, el('div', 'editor-actions', discard, close, submit));
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (submit.disabled) return;
+    if (submit.disabled || editingDraft !== draft || !editor.open) return;
     if (!draft.values.title.trim() || !draft.actor.trim()) {
       message.textContent = 'Enter a title and an actor name.';
       (!draft.values.title.trim() ? titleInput : actorInput).focus();
@@ -549,8 +558,10 @@ function renderEditor(draft) {
     }
     dataFields.disabled = submit.disabled = close.disabled = discard.disabled = true;
     const saveToken = token;
-    editor.dataset.saving = 'true';
-    message.textContent = 'Saving…';
+    draft.saving = true;
+    const saveRoute = readRoute();
+    const isActive = () => editor.open && editingDraft === draft;
+    draft.message = message.textContent = 'Saving…';
     try {
       const receipt = await api(draft.create ? '/api/cards' : `/api/cards/${draft.id}`, draft.create ? 'POST' : 'PATCH', payload);
       if (saveToken !== token) return;
@@ -560,16 +571,18 @@ function renderEditor(draft) {
       }
       rememberActor(draft.actor);
       drafts.delete(draft.key);
-      editor.close();
-      if (draft.create) {
+      const active = isActive();
+      if (active) editor.close();
+      const current = readRoute();
+      if (active && draft.create && current.project === saveRoute.project && current.selectedId === saveRoute.selectedId) {
         const hash = new URLSearchParams({ project: String(draft.id), card: String(receipt.id) });
         history.pushState(null, '', `#${hash}`);
       }
       // Reload rather than synthesizing cards with incomplete runtime metadata.
-      if (!await refreshBoard(`Saved card #${receipt.id} · revision ${receipt.revision}.`, true)) {
+      if (!await refreshBoard(`Saved card #${receipt.id} · revision ${receipt.revision}.`, active)) {
         if (saveToken !== token) return;
         const refreshNotice = status.textContent;
-        render(true);
+        render(active && !editor.open);
         setStatus(`Saved card #${receipt.id} · revision ${receipt.revision}. ${refreshNotice}`, true);
       }
     } catch (error) {
@@ -588,11 +601,14 @@ function renderEditor(draft) {
       } else {
         draft.message = errorText(error);
       }
-      renderEditor(draft);
-      const focusTarget = editor.querySelector('.conflict button') ?? editor.querySelector('.editor-message');
-      focusTarget.tabIndex = focusTarget.matches('button') ? 0 : -1;
-      focusTarget.focus();
-    } finally { if (saveToken === token) delete editor.dataset.saving; }
+      draft.saving = false;
+      if (isActive()) {
+        renderEditor(draft);
+        const focusTarget = editor.querySelector('.conflict button') ?? editor.querySelector('.editor-message');
+        focusTarget.tabIndex = focusTarget.matches('button') ? 0 : -1;
+        focusTarget.focus();
+      }
+    } finally { draft.saving = false; }
   });
   editor.replaceChildren(heading, form);
 }
@@ -613,7 +629,7 @@ function specError(error) {
 function specOperationPanel(id, meta) {
   return el('section', 'spec-summary', el('h3', '', specOperationStatus(meta)),
     el('p', 'subtle', 'Protected review card · Supplied repository evidence is UNVERIFIED.'),
-    button('Open spec review', () => openSpecReview(id), 'primary'));
+    button('Open spec review', () => openSpecReview(id, cards.get(id)?.parent_id ?? meta.project_id), 'primary'));
 }
 function specHeader(title, subtitle) {
   const heading = el('h2', '', title);
@@ -729,7 +745,7 @@ function openSpecCreate(project) {
       if (!active()) return;
       const prepared = response.operation;
       if (prepared?.project_id !== project.id || prepared.kind !== payload.kind) throw new Error('The server did not return the requested review.');
-      renderSpecReview(response, prepared.card?.id, payload.actor);
+      renderSpecReview(response, prepared.card?.id, project.id, payload.actor);
       rememberActor(payload.actor);
       refreshBoard(`Prepared spec review #${prepared.card.id}. No requirement cards were changed.`);
     } catch (error) {
@@ -760,7 +776,7 @@ function renderSpecLoadError(text, retry) {
   specReviewDialog.append(el('div', 'editor-form', live('p', 'notice', text),
     el('div', 'editor-actions', retry, specClose())));
 }
-async function openSpecReview(id) {
+async function openSpecReview(id, projectId) {
   if (!validId(id)) return;
   specHeader(`Spec review #${id}`, 'Loading the stored proposal…');
   specReviewDialog.append(el('div', 'editor-form', live('p', 'subtle', 'Loading…'), el('div', 'editor-actions', specClose())));
@@ -768,11 +784,11 @@ async function openSpecReview(id) {
   const active = specSession();
   try {
     const response = await api(`${specEndpoint}/${id}`);
-    if (active() && loading.isConnected) renderSpecReview(response, id);
+    if (active() && loading.isConnected) renderSpecReview(response, id, projectId);
   } catch (error) {
     if (!active() || !loading.isConnected) return;
     specHeader(`Spec review #${id}`);
-    renderSpecLoadError(`Could not load the proposal. ${specError(error)}`, button('Retry load', () => openSpecReview(id)));
+    renderSpecLoadError(`Could not load the proposal. ${specError(error)}`, button('Retry load', () => openSpecReview(id, projectId)));
   }
 }
 function reviewFacts(facts) {
@@ -888,13 +904,14 @@ function proposalTree(proposal) {
   }
   return { tree, removed, blockers };
 }
-function renderSpecReview(response, id, actorDefault) {
+function renderSpecReview(response, id, projectId, actorDefault) {
   const operation = response?.operation;
   const proposal = operation?.proposal;
   const reviewToken = response?.review_token;
   if (response?.ok !== true || response.repository_evidence !== specEvidence || !validId(id) || operation?.card?.id !== id ||
       !validId(operation.project_id) || !Object.hasOwn(specKinds, operation.kind) || !record(proposal) ||
       (!operation.approval && reviewToken == null)) throw new Error('The server did not return a usable spec review.');
+  if (validId(projectId) && operation.project_id !== projectId) throw new Error('The stored review is for a different project.');
   const { tree, removed, blockers } = proposalTree(proposal);
   const approved = operation.approval;
   const body = el('div', 'editor-form spec-proposal', el('p', 'notice', evidenceWarning),
@@ -909,7 +926,7 @@ function renderSpecReview(response, id, actorDefault) {
   const footer = el('section', 'review-footer');
   const actions = el('div', 'editor-actions');
   const close = specClose();
-  const reload = button('Reload stored review', () => openSpecReview(id));
+  const reload = button('Reload stored review', () => openSpecReview(id, operation.project_id));
   const message = live('p', 'editor-message', '');
   if (approved) footer.append(approvalPanel(approved));
   else if (blockers) footer.append(el('p', 'notice', `Approval is blocked: ${blockers} ${blockers === 1 ? 'requirement needs' : 'requirements need'} resolution. Resolve the underlying inputs or board conflicts and prepare a new review.`));
@@ -955,7 +972,8 @@ function renderSpecReview(response, id, actorDefault) {
   actions.prepend(close, reload);
   footer.append(message, actions);
   body.append(footer);
-  specHeader(`${specKind(operation.kind)} review #${id}`, `Project #${operation.project_id} · ${approved ? 'Approved' : 'Review pending'}`);
+  const project = cards.get(operation.project_id);
+  specHeader(`${specKind(operation.kind)} review #${id}`, `Project #${operation.project_id}${project ? ` · ${project.title}` : ''} · ${approved ? 'Approved' : 'Review pending'}`);
   specReviewDialog.append(body);
 }
 function approvalPanel(approval) {
@@ -982,8 +1000,12 @@ function boot() {
     if (document.activeElement === document.body) (view.querySelector('h2, h1') ?? refresh).focus();
   });
   refresh.addEventListener('click', () => refreshBoard('Board refreshed.'));
-  editor.addEventListener('cancel', event => { if (editor.dataset.saving) event.preventDefault(); });
-  editor.addEventListener('close', () => { if (readOnly && !view.querySelector('.read-only-notice')) render(true); });
+  editor.addEventListener('cancel', event => { if (editingDraft?.saving) event.preventDefault(); });
+  editor.addEventListener('close', () => {
+    if (editor.open) return;
+    editingDraft = undefined;
+    if (readOnly && !view.querySelector('.read-only-notice')) render(true);
+  });
   document.querySelector('.skip').addEventListener('click', event => {
     event.preventDefault();
     document.getElementById('workspace').focus();
@@ -991,11 +1013,18 @@ function boot() {
   window.addEventListener('hashchange', () => {
     const previousToken = token;
     consumeCredential();
-    if (token !== previousToken || (specReviewDialog.open && lastRoute?.project !== readRoute().project)) {
+    const nextRoute = readRoute();
+    const routeChanged = lastRoute?.project !== nextRoute.project || lastRoute?.selectedId !== nextRoute.selectedId;
+    if (token !== previousToken || (specReviewDialog.open && routeChanged)) {
       ++specDialogEpoch;
       delete specReviewDialog.dataset.busy;
       if (specReviewDialog.open) specReviewDialog.close();
       specReviewDialog.replaceChildren();
+    }
+    if (token !== previousToken || (editor.open && routeChanged)) {
+      if (editor.open) editor.close();
+      editingDraft = undefined;
+      editor.replaceChildren();
     }
     if (token !== previousToken) {
       snapshot = undefined;
@@ -1003,10 +1032,6 @@ function boot() {
       drafts.clear();
       actor = '';
       readOnly = false;
-      delete editor.dataset.saving;
-      if (editor.open) editor.close();
-
-      editor.replaceChildren();
       lastRoute = undefined;
       view.replaceChildren();
       projects.replaceChildren();

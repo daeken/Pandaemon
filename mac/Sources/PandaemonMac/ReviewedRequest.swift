@@ -3,10 +3,19 @@ import Foundation
 // Builds arguments only. Nothing here reads the board, runs a command, or starts work.
 struct ReviewedRequest: Identifiable {
     let card: Card
+    let rootID: Int?
+
+    init(card: Card, tree: BoardTree) {
+        self.card = card
+        rootID = tree.topLevelRoot(of: card.id)?.id
+    }
+
+    // `feature` and `develop` target the built-in root, not an arbitrary project.
+    var supportsBuiltInWorkflow: Bool { rootID == 1 && Self.isOrdinaryRequest(card) }
     var id: Int { card.id }
     var featureKey: String { "mac-request-\(id)-r\(card.revision)" }
 
-    static func offersGuide(for card: Card) -> Bool {
+    static func isOrdinaryRequest(_ card: Card) -> Bool {
         card.parentID != nil && card.feature == nil && (card.key == "card-\(card.id)" || card.kind == "card")
     }
 
@@ -67,6 +76,7 @@ struct ReviewedRequestCommands {
 
     var setupIssues: [String] {
         var issues: [String] = []
+        if !request.supportsBuiltInWorkflow { issues.append("This guide is only available for requests on the built-in Pandaemon project.") }
         if !executableAvailable { issues.append("Install the matching panda CLI or set PANDAEMON_CLI to its absolute executable path, then reopen the guide.") }
         if !Self.absolutePath(home) { issues.append("The app needs an absolute Pandaemon home. Check its PANDA_SOCKET or PANDAEMON_HOME configuration.") }
         return issues
@@ -102,7 +112,7 @@ struct ReviewedRequestCommands {
     }
 
     var localBaseLookup: String? {
-        guard Self.absolutePath(repo) else { return nil }
+        guard request.supportsBuiltInWorkflow, Self.absolutePath(repo) else { return nil }
         return Self.literalCommand(["/usr/bin/git", "-C", repo, "rev-parse", "--verify", "HEAD"])
     }
 

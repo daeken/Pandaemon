@@ -11,6 +11,7 @@ pub mod release;
 pub(crate) mod scope;
 pub use scope::CREATE_OP as GUARDED_FEATURE_OP;
 
+use crate::marten::{OPENAI_EFFORT, OpenAiModel};
 use anyhow::{Context, Result, bail, ensure};
 use panda_board::{Attribution, Board, Claim, Column, Edit, Pause};
 use panda_skills::Resolved;
@@ -28,6 +29,19 @@ use std::{
 };
 
 pub(crate) const IMPLEMENTATION_RECOVERY_CLAIM: &str = "claim-implementation-recovery-v1";
+// Older servers must reject this op rather than silently issue a Terra lease.
+pub(crate) const NATIVE_FEATURE_CLAIM: &str = "claim-native-feature-v1";
+
+pub(crate) fn native_feature_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "planning" | "specification" | "revision" | "review" | "implementation" | "integration"
+    )
+}
+
+// The single writer reserves card 1 as the built-in Pandaemon root. Names
+// are editable and never confer development authority.
+const BUILTIN_ROOT: i64 = 1;
 const TTL: i64 = 600;
 
 fn database() -> Result<Connection> {
@@ -61,8 +75,13 @@ fn job(db: &Connection, id: i64) -> Result<Job> {
         None => Ok(Job {
             feature: None,
             key: format!("card-{id}"),
-            kind: if id == 1 { "project" } else { "implementation" }.into(),
-            description: if id == 1 {
+            kind: if id == BUILTIN_ROOT {
+                "project"
+            } else {
+                "implementation"
+            }
+            .into(),
+            description: if id == BUILTIN_ROOT {
                 "Built-in Pandaemon development board"
             } else {
                 "Use the current written card requirements."
@@ -73,7 +92,32 @@ fn job(db: &Connection, id: i64) -> Result<Job> {
     }
 }
 
-pub fn metadata(id: i64) -> Result<Value> {
+fn in_builtin_project(board: &Board, mut id: i64) -> Result<bool> {
+    loop {
+        match board.get_card(id)?.parent_id {
+            Some(parent) => id = parent,
+            None => return Ok(id == BUILTIN_ROOT),
+        }
+    }
+}
+
+fn require_builtin_project(board: &Board, id: i64) -> Result<()> {
+    ensure!(
+        in_builtin_project(board, id)?,
+        "outside the built-in development project"
+    );
+    Ok(())
+}
+
+pub fn metadata(board: &Board, card: &panda_board::Card) -> Result<Value> {
+    let id = card.id;
+    if !in_builtin_project(board, id)? {
+        return Ok(if card.parent_id.is_none() {
+            json!({"kind":"project"})
+        } else {
+            json!({})
+        });
+    }
     let db = database()?;
     let task = job(&db, id)?;
     let mut value = serde_json::to_value(&task)?;
@@ -138,12 +182,55 @@ fn claim(
     activation: u64,
     now: i64,
 ) -> Result<Value> {
-    let worker = msg["worker"].as_str().context("worker is required")?;
+    let native = msg["op"] == NATIVE_FEATURE_CLAIM;
+    let requested = msg
+        .get("card")
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|id| *id > 0)
+                .context("invalid card ID")
+        })
+        .transpose()?;
+    let (model, worker, feature) = if native {
+        ensure!(msg.get("session").is_none(), "expected an operator request");
+        ensure!(
+            requested.is_some_and(|id| id > 0),
+            "native claim requires an exact card"
+        );
+        let feature = msg["feature"]
+            .as_i64()
+            .filter(|&id| id > 1)
+            .context("native claim requires a feature parent")?;
+        let parent = board.get_card(feature)?;
+        let parent_job = job(db, feature)?;
+        ensure!(
+            parent.parent_id == Some(BUILTIN_ROOT)
+                && parent_job.kind == "project"
+                && parent_job.key == "feature",
+            "not a feature parent"
+        );
+        let model: OpenAiModel = msg["model"]
+            .as_str()
+            .context("native claim requires a model")?
+            .parse()
+            .map_err(anyhow::Error::msg)?;
+        (model, model.worker(), Some(feature))
+    } else {
+        ensure!(
+            msg.get("model").is_none(),
+            "model selection requires a native feature claim"
+        );
+        (
+            OpenAiModel::default(),
+            msg["worker"].as_str().context("worker is required")?,
+            None,
+        )
+    };
     ensure!(
         worker.len() <= 128 && !worker.trim().is_empty(),
         "invalid worker"
     );
-    let requested = msg["card"].as_i64();
     // Optional comparison for an exact operator reclaim; never turn malformed
     // preconditions into a generic claim. The admitted writer serializes this
     // comparison and the normal transactional Board::claim below.
@@ -166,9 +253,13 @@ fn claim(
     } else {
         None
     };
-    let cards = board.eligible_cards(now)?;
-    for card in cards {
-        if requested.is_some_and(|id| id != card.id) {
+    // Apply the same scope gate to automatic and exact claims before resolving
+    // a job or reading its execution transcript.
+    for card in board.cards()? {
+        if requested.is_some_and(|id| id != card.id)
+            || !in_builtin_project(board, card.id)?
+            || !board.eligibility(card.id, now)?.eligible
+        {
             continue;
         }
         if let Some((revision, generation)) = expected
@@ -182,6 +273,11 @@ fn claim(
             continue;
         }
         let task = job(db, card.id)?;
+        if let Some(parent) = feature
+            && (card.parent_id != Some(parent) || !native_feature_kind(&task.kind))
+        {
+            continue;
+        }
         if expected.is_some() && (task.kind != "implementation" || task.feature.is_none()) {
             continue;
         }
@@ -207,15 +303,7 @@ fn claim(
         let session = hex::encode(entropy);
         let lease = board.claim(card.id, worker, now, TTL)?;
         let assignment = (|| -> Result<Value> {
-            let mut inputs = Vec::new();
-            for input in &lease.inputs {
-                let product = board.get_product(input.product_id)?;
-                ensure!(
-                    product.revision == input.revision,
-                    "input revision mismatch"
-                );
-                inputs.push(product);
-            }
+            let inputs = scoped_inputs(board, &lease.inputs)?;
             let mut context: Vec<_> = transcript(card.id)?
                 .events()?
                 .into_iter()
@@ -228,7 +316,7 @@ fn claim(
             let feature_criteria = feature::contract(&task, &inputs)?;
             let snapshot = json!({"skill":skill, "job":task, "card":card, "inputs":inputs,
                 "feature_criteria":feature_criteria,
-                "model":"gpt-6.1-terra","effort":"xhigh","generation":lease.generation});
+                "model":model.as_str(),"effort":OPENAI_EFFORT,"generation":lease.generation});
             db.execute("DELETE FROM runtime_sessions WHERE card_id=?1", [card.id])?;
             db.execute(
                 "INSERT INTO runtime_sessions VALUES(?1,?2,?3,?4,?5)",
@@ -257,6 +345,47 @@ fn claim(
         return assignment;
     }
     Ok(Value::Null)
+}
+
+fn pinned_product(board: &Board, input: &panda_board::Input) -> Result<panda_board::Product> {
+    let product = board.get_product(input.product_id)?;
+    ensure!(
+        product.revision == input.revision,
+        "input revision mismatch"
+    );
+    Ok(product)
+}
+
+fn scoped_inputs(
+    board: &Board,
+    inputs: &[panda_board::Input],
+) -> Result<Vec<panda_board::Product>> {
+    let products = inputs
+        .iter()
+        .map(|input| pinned_product(board, input))
+        .collect::<Result<Vec<_>>>()?;
+    check_input_scope(board, &products)?;
+    Ok(products)
+}
+
+// Do not hand a worker (or the release path) a product derived from an
+// unrelated root, even if the immediate producer belongs to Pandaemon.
+fn check_input_scope(board: &Board, products: &[panda_board::Product]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for product in products {
+        require_builtin_project(board, product.card_id)?;
+        seen.insert((product.id, product.revision));
+        pending.extend(product.inputs.iter().cloned());
+    }
+    while let Some(input) = pending.pop() {
+        if seen.insert((input.product_id, input.revision)) {
+            let product = pinned_product(board, &input)?;
+            require_builtin_project(board, product.card_id)?;
+            pending.extend(product.inputs);
+        }
+    }
+    Ok(())
 }
 
 fn finish(
@@ -365,7 +494,10 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
         );
         return feature::start(board, &msg);
     }
-    if op == "claim" || op == IMPLEMENTATION_RECOVERY_CLAIM {
+    if matches!(
+        op,
+        "claim" | IMPLEMENTATION_RECOVERY_CLAIM | NATIVE_FEATURE_CLAIM
+    ) {
         return claim(board, &db, &msg, activation, now);
     }
     let key = digest(msg["session"].as_str().context("session required")?);
@@ -380,6 +512,7 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
     let lease: Claim = serde_json::from_str(&lease)?;
     let snapshot: Value = serde_json::from_str(&snapshot)?;
     let card = board.get_card(lease.card_id)?;
+    require_builtin_project(board, card.id)?;
     if op == "release" {
         let reason = msg["reason"].as_str().unwrap_or("waiting for worker");
         ensure!(reason.len() <= 1024, "oversized waiting reason");
@@ -413,6 +546,9 @@ pub fn agent(board: &mut Board, msg: Value, activation: u64) -> Result<Value> {
     );
     // Re-check the live board revision, generation and expiry on every call,
     // not just when the server originally issued the session.
+    if matches!(op, "call_tool" | "deliver") {
+        scoped_inputs(board, &lease.inputs)?;
+    }
     let current = board.heartbeat(&lease, now, TTL, op == "deliver")?;
     match op {
         "heartbeat" => Ok(json!({"expires_at":current.expires_at})),

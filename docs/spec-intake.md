@@ -64,6 +64,16 @@ The coverage values are `Unknown`, `Gap`, `Partial`, and `Present`. Non-`Unknown
 
 When the mappings and observations are ready, set `reviewed` to `true`. This asserts intake review only; it is not a signature or board approval.
 
+### Create a separate project (optional)
+
+On the same running local board, an operator can create a new empty, paused project:
+
+```sh
+panda project create --title 'Example project' --actor 'Your Name'
+```
+
+Use `id` from the JSON reply as `--project-id` below. The new root has `parent_id: null`, `column: "Backlog"`, `pause: "Paused"`, `paused: true`, and `revision: 1`. Creation leaves the built-in project (`panda show`, ID 1) alone and does not run Bootstrap or start work. An exact title match with any existing root rejects creation without changes. If the response is lost, check `panda board` before retrying. This command requires a server that supports `project-create-v1` and is unavailable from a worker session.
+
 ## 3. Produce preparation JSON
 
 ```sh

@@ -74,6 +74,7 @@ pub fn confirm(
     receipt: &Value,
     now: i64,
 ) -> Result<()> {
+    require_builtin_project(board, id)?;
     if receipt["outcome"] != "confirmed" || board.get_card(id)?.column == Column::Done {
         return Ok(());
     }

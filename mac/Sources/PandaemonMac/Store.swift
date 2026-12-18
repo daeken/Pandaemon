@@ -169,7 +169,11 @@ final class Store: ObservableObject {
         // An inconclusive near-empty response is not evidence that loaded projects vanished.
         if !unconfirmed || (cards.count <= 1 && !board.cards.isEmpty) {
             apply(board)
-            if tree.card(currentID) == nil { currentID = cards.first(where: { $0.parentID == nil })?.id }
+            if tree.card(currentID) == nil {
+                currentID = cards.first(where: { $0.id == 1 && $0.hasExplicitNullParent })?.id
+                    ?? cards.first(where: { $0.parentID == nil })?.id
+                clearSelection()
+            }
         }
         boardRead = board.setupEligible ? .uninitialized : unconfirmed ? .unconfirmed : .connected
         setupGeneration = board.setupEligible ? boardGeneration : nil
@@ -207,7 +211,16 @@ final class Store: ObservableObject {
         }
     }
 
-    func open(_ id: Int) { currentID = id; selectedID = nil; history = ""; historyError = nil; answer = "" }
+    func open(_ id: Int) { currentID = id; clearSelection() }
+
+    func clearSelection() {
+        detailGeneration += 1
+        selectedID = nil
+        detailLoading = false
+        history = ""
+        historyError = nil
+        answer = ""
+    }
     func select(_ id: Int) {
         selectedID = id; history = ""; historyError = nil; answer = ""
         if let card = selected { beginContent(card) }

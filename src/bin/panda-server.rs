@@ -5,7 +5,7 @@ use panda_board::{
     PartialEdit, Pause,
 };
 use panda_transcript::{EventInput, Operation, OperationPhase, Transcript};
-use pandaemon::protocol::{Reply, Request, VERSION};
+use pandaemon::protocol::{PROJECT_CREATE_OP, Reply, Request, VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -74,6 +74,14 @@ fn limit_history(value: &mut Value) -> Result<()> {
 
 const MAX_CONTENT_FIELD_BYTES: usize = 128_000;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectCreate {
+    #[serde(rename = "op")]
+    _op: String,
+    title: String,
+    actor: String,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContentAdd {
@@ -244,7 +252,7 @@ impl Server {
         if let Some(summary) = spec_rpc::summary(&self.board, card.id)? {
             value["spec_operation"] = summary;
         }
-        let metadata = pandaemon::runtime::metadata(card.id)?;
+        let metadata = pandaemon::runtime::metadata(&self.board, card)?;
         if metadata["key"] == "verify"
             && metadata["kind"] == "verification"
             && metadata["feature"].is_object()
@@ -394,7 +402,6 @@ impl Server {
             serde_json::to_vec(&evidence)?.len() <= 128_000,
             "release evidence exceeds the size limit"
         );
-        let transcript = self.transcript(card)?;
         pandaemon::runtime::recovery::confirm(
             &mut self.board,
             card,
@@ -402,6 +409,7 @@ impl Server {
             &evidence,
             now_seconds()?,
         )?;
+        let transcript = self.transcript(card)?;
         let id = format!(
             "release-result:{}",
             hex::encode(Sha256::digest(deployment.as_bytes()))
@@ -507,7 +515,7 @@ impl Server {
     fn rehearsal(&mut self) -> Result<()> {
         let actor = Attribution::new("rehearsal");
         // Include the additive session metadata in the fallback check.
-        pandaemon::runtime::metadata(1)?;
+        pandaemon::runtime::metadata(&self.board, &self.board.get_card(1)?)?;
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         // A separate root ensures a copied production pause cannot affect this test.
         let project = self.board.create_project("Rehearsal", &actor)?;
@@ -700,6 +708,19 @@ impl Server {
                 }
                 self.require_admitted()?;
                 ensure!(!self.rehearse, "agents are unavailable during rehearsal");
+                if payload["op"] == PROJECT_CREATE_OP {
+                    ensure!(
+                        payload.get("session").is_none(),
+                        "expected an operator request"
+                    );
+                    let request: ProjectCreate = serde_json::from_value(payload)?;
+                    validate_text(&request.title, "title", 4096)?;
+                    validate_text(&request.actor, "actor", 256)?;
+                    let card = self
+                        .board
+                        .create_paused_project(&request.title, &Attribution::new(request.actor))?;
+                    return Ok(Reply::Card(card_value(&card)?));
+                }
                 if payload["op"] == "ordinary-card-add-v1" {
                     let request: ContentAdd = serde_json::from_value(payload)?;
                     ensure!(request.op == "ordinary-card-add-v1", "invalid operation");

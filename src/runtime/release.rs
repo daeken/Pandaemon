@@ -155,6 +155,7 @@ fn guarded(
 }
 
 pub fn evidence(board: &Board, id: i64) -> Result<Evidence> {
+    require_builtin_project(board, id)?;
     let db = database()?;
     let task = job(&db, id)?;
     ensure!(
@@ -165,7 +166,9 @@ pub fn evidence(board: &Board, id: i64) -> Result<Evidence> {
 }
 
 pub(super) fn resolve(board: &Board, db: &Connection, id: i64, task: &Job) -> Result<Evidence> {
+    require_builtin_project(board, id)?;
     let mut inputs = deliveries(board, id)?;
+    check_input_scope(board, &inputs)?;
     let is_guarded = task.feature.is_some();
     ensure!(
         inputs.len() == if is_guarded { 3 } else { 2 },

@@ -206,6 +206,11 @@ struct BoardTree {
         }
         return status
     }
+    func topLevelRoot(of id: Int?) -> Card? {
+        guard let root = breadcrumb(id).first, root.hasExplicitNullParent else { return nil }
+        return root
+    }
+
     func breadcrumb(_ id: Int?) -> [Card] {
         var result: [Card] = []
         var next = id

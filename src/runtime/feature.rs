@@ -30,6 +30,7 @@ fn create(
     scope: &str,
     steps: &[Step<'_>],
 ) -> Result<Vec<i64>> {
+    require_builtin_project(board, parent.unwrap_or(BUILTIN_ROOT))?;
     let db = database()?;
     let mut cards = Vec::new();
     let mut deps = Vec::new();
@@ -63,7 +64,7 @@ fn create(
         jobs.push((key, encoded));
         let parent = match parent {
             Some(id) => SeedParent::Existing(id),
-            None if i == 0 => SeedParent::Existing(1),
+            None if i == 0 => SeedParent::Existing(BUILTIN_ROOT),
             None => SeedParent::New(0),
         };
         cards.push(SeedCard {
@@ -109,6 +110,18 @@ fn create(
 }
 
 pub fn start(board: &mut Board, msg: &Value) -> Result<Value> {
+    // This is a Pandaemon development command, not an import or a
+    // project-targeted operation. Do not silently discard a project selector.
+    ensure!(
+        msg.as_object()
+            .is_some_and(|fields| fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "op" | "id" | "title" | "actor" | "acceptance_checks" | "release"
+                )
+            })),
+        "guarded feature creation is built-in only; unexpected request fields"
+    );
     let brief: Brief = serde_json::from_value(msg.clone())?;
     ensure!(
         (1..=80).contains(&brief.id.len())

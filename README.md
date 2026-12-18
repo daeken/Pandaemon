@@ -71,6 +71,19 @@ This creates a parent and planning card. The planning result creates a specifica
 
 `work` starts or reconnects the development host and runs the foreground worker. It uses the local development repository if present, otherwise the current checkout. Omit `--once` to continue polling. If the process stops, the server keeps the board. Wait for outstanding work to finish before stopping a worker. Check `board` and `history` for waiting reasons and delivery evidence even when a one-shot worker exits successfully.
 
+### Model selection for scoped native development
+
+`panda develop` (including the scoped worker service that invokes it) and `panda run --once --feature-card ID` default to `gpt-6.3-astra` at `xhigh` for new native attempts. Override with `--model gpt-6.1-terra` to select Terra at the same effort for one invocation:
+
+```sh
+panda run --once --feature-card ID --repo PATH --base SHA --model gpt-6.1-terra
+panda develop --feature-card ID --repo PATH --base SHA --model gpt-6.1-terra
+```
+
+Use `--home` to point `panda` at the intended development board. The first command only drains eligible native children of the feature; it cannot run verification or release. `develop` can also dispatch hosted verification as before; model selection applies only to its native phase and does not authorize promotion. Only the two exact model IDs are accepted. `--model` is not supported with unscoped `run`, `--codex`, or `--self-deploy`.
+
+Use an updated CLI and server for Astra. Older servers reject the versioned claim rather than assigning Terra; an explicit Terra override uses the existing claim protocol. There is no automatic fallback to Terra, Codex, or another provider. History records the requested model and effort in the pinned assignment and attributes Astra attempts to `astra-local`. This is not independent confirmation of which model the provider served. Unscoped workers, the legacy Codex adapter, direct prompts, and recovery commands retain their defaults. Existing attempts and history are not rewritten.
+
 ## Connect a model and open the Mac client
 
 Open **Pandaemon → Settings** (⌘,) and sign in with ChatGPT. Finish authorization in a browser on the same Mac: the callback uses loopback and PKCE. Pandaemon manages its own credentials, not the Codex CLI or Marten login. Settings also lets you save and remove optional Jev and DeepSeek keys. `./scripts/dev.sh providers` reports local readiness, not network access or provider acceptance. Use a matching build of the app and CLI: `dev.sh start` does not replace existing installed binaries.
@@ -157,7 +170,7 @@ The native worker uses Pandaemon’s OpenAI subscription login and bounded workt
 
 `panda invoke openai` and `panda invoke deepseek` take a JSON object with a `prompt` string on stdin. `panda invoke jev` takes `state` and `question` strings. DeepSeek and Jev require explicit requests and can incur charges. Keep credentials out of card text, prompts, scripts, logs and deliverables.
 
-For direct OpenAI requests, set `model` to `gpt-6.3-astra` or `gpt-6.1-terra`. Omitting it keeps Terra; unknown names are rejected. This selection applies only to that invocation, not development workers. DeepSeek uses `deepseek-flash`, the provider’s [current Flash alias](https://api-docs.deepseek.com/updates/).
+For direct OpenAI requests, set `model` to `gpt-6.3-astra` or `gpt-6.1-terra`. Omitting it keeps Terra; unknown names are rejected. This selection applies only to that direct invocation; native feature work has a separate default and CLI override described above. DeepSeek uses `deepseek-flash`, the provider’s [current Flash alias](https://api-docs.deepseek.com/updates/).
 
 ```sh
 printf '%s\n' '{"model":"gpt-6.3-astra","prompt":"Reply with OK."}' | panda invoke openai

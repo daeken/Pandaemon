@@ -16,6 +16,8 @@ mod release_rehearsal;
 mod implementation_recovery;
 #[path = "fixtures/ordinary_content_cli.rs"]
 mod ordinary_content_cli;
+#[path = "fixtures/project_create_cli.rs"]
+mod project_create_cli;
 #[path = "fixtures/web_cli.rs"]
 mod web_cli;
 

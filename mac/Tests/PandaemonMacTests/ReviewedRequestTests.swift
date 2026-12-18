@@ -17,19 +17,42 @@ final class ReviewedRequestTests: XCTestCase {
     }
 
     private func guide(_ card: Card, executable: String = "/tool/panda", home: String = "/private/board home",
-                       installed: Bool = true) -> ReviewedRequestCommands {
-        ReviewedRequestCommands(request: ReviewedRequest(card: card),
+                       installed: Bool = true, tree: BoardTree? = nil) -> ReviewedRequestCommands {
+        let primary = try! JSONDecoder().decode(Card.self, from: Data(#"{"id":1,"title":"Pandaemon","parent_id":null}"#.utf8))
+        return ReviewedRequestCommands(request: ReviewedRequest(card: card, tree: tree ?? BoardTree(cards: [primary, card])),
             cli: CLI(environment: ["PANDAEMON_CLI": executable, "PANDA_SOCKET": home, "PANDAEMON_HOME": "/wrong-home"]),
             isExecutable: { _ in installed })
     }
 
     func testGuideTargetsOrdinaryCardsNotWorkflowJobsOrRoot() throws {
-        XCTAssertTrue(ReviewedRequest.offersGuide(for: try card()))
-        XCTAssertTrue(ReviewedRequest.offersGuide(for: try card(kind: "card", key: "", complete: false)))
-        XCTAssertFalse(ReviewedRequest.offersGuide(for: try card(parent: nil)))
-        XCTAssertFalse(ReviewedRequest.offersGuide(for: try card(kind: "project", key: "feature", feature: true)))
-        XCTAssertFalse(ReviewedRequest.offersGuide(for: try card(key: "implement", feature: true)))
-        XCTAssertFalse(ReviewedRequest.offersGuide(for: try card(kind: "planning", key: "plan")))
+        XCTAssertTrue(guide(try card()).request.supportsBuiltInWorkflow)
+        XCTAssertTrue(guide(try card(kind: "card", key: "", complete: false)).request.supportsBuiltInWorkflow)
+        XCTAssertFalse(guide(try card(parent: nil)).request.supportsBuiltInWorkflow)
+        XCTAssertFalse(guide(try card(kind: "project", key: "feature", feature: true)).request.supportsBuiltInWorkflow)
+        XCTAssertFalse(guide(try card(key: "implement", feature: true)).request.supportsBuiltInWorkflow)
+        XCTAssertFalse(guide(try card(kind: "planning", key: "plan")).request.supportsBuiltInWorkflow)
+    }
+
+    func testGuideDoesNotCopyCommandsForSecondaryOrUnprovenRoots() throws {
+        let primary = try JSONDecoder().decode(Card.self, from: Data(#"{"id":1,"title":"Renamed primary","parent_id":null}"#.utf8))
+        let secondary = try JSONDecoder().decode(Card.self, from: Data(#"{"id":12,"title":"Pandaemon","parent_id":null}"#.utf8))
+        let nested = try JSONDecoder().decode(Card.self, from: Data(#"{"id":13,"title":"Nested","parent_id":12}"#.utf8))
+        for parent in [12, 13, 14] {
+            let source = try card(parent: parent)
+            var commands = guide(source, tree: BoardTree(cards: [primary, secondary, nested, source]))
+            XCTAssertEqual(commands.request.rootID, parent == 14 ? nil : 12)
+            XCTAssertFalse(commands.request.supportsBuiltInWorkflow)
+            commands.repo = "/checkout"
+            commands.base = base
+            commands.prerequisitesConfirmed = true
+            commands.actor = "Example Author"
+            commands.featureCard = "90"
+            commands.promote = true
+            XCTAssertNil(commands.preflight(.show))
+            XCTAssertNil(commands.localBaseLookup)
+            XCTAssertNil(commands.featureCommand)
+            XCTAssertNil(commands.developCommand)
+        }
     }
 
     func testMissingPrerequisitesAndIndependentDevelopmentStep() throws {

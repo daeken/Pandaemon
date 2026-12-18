@@ -6,7 +6,12 @@ use crate::runtime::scope::{
     AuditRejection, GAP_REASON_INSTRUCTIONS, HOSTED_DEPENDENCIES, ScopeGaps,
     validate_native_integration, verify_git_evidence,
 };
-use crate::{local, protocol::Request};
+use crate::{
+    local,
+    marten::{OPENAI_EFFORT, OpenAiModel},
+    protocol::Request,
+    runtime::{NATIVE_FEATURE_CLAIM, native_feature_kind},
+};
 use anyhow::{Context, Result, bail, ensure};
 use panda_worker::Workspace;
 use serde_json::{Value, json};
@@ -682,28 +687,43 @@ fn process_claim_with_mode(
     Ok(false)
 }
 
+/// Default for the scoped native development path, not generic workers.
+pub(crate) const DEFAULT_FEATURE_MODEL: OpenAiModel = OpenAiModel::Astra;
+
 /// Run native work for just the direct children of a feature on the current server.
 /// No verification, release jobs, or deployment are supported in this mode.
 pub fn run_feature_once(home: &Path, repo: &Path, base: &str, parent: i64) -> Result<()> {
+    run_feature_once_with_model(home, repo, base, parent, DEFAULT_FEATURE_MODEL)
+}
+
+/// Override the model for this feature drain only.
+pub fn run_feature_once_with_model(
+    home: &Path,
+    repo: &Path,
+    base: &str,
+    parent: i64,
+    model: OpenAiModel,
+) -> Result<()> {
     ensure!(
         home.is_dir() && repo.is_dir(),
         "home and repository must exist"
     );
     let mut invoke =
         |path: &Path, prompt: &str, writable, heartbeat: &mut dyn FnMut() -> Result<()>| {
-            crate::native::invoke(
+            crate::native::invoke_with_model(
                 &crate::auth::secrets(home),
                 path,
                 prompt,
                 writable,
                 heartbeat,
+                model,
             )
         };
     drain_feature(
         home,
         repo,
         base,
-        parent,
+        (parent, model),
         &mut |request| local::board(home, request),
         &mut || {
             crate::auth::refresh(home).map_err(|_| {
@@ -718,7 +738,7 @@ fn drain_feature(
     home: &Path,
     repo: &Path,
     base: &str,
-    parent: i64,
+    (parent, model): (i64, OpenAiModel),
     request: &mut dyn FnMut(Request) -> Result<Value>,
     ready: &mut dyn FnMut() -> Result<()>,
     invoke: &mut Invoke<'_>,
@@ -763,15 +783,7 @@ fn drain_feature(
                 continue;
             };
             if attempted.contains(&id)
-                || !matches!(
-                    kind,
-                    "planning"
-                        | "specification"
-                        | "revision"
-                        | "review"
-                        | "implementation"
-                        | "integration"
-                )
+                || !native_feature_kind(kind)
                 || !card["reasons"].as_array().is_some_and(Vec::is_empty)
             {
                 continue;
@@ -810,7 +822,13 @@ fn drain_feature(
         }
         attempted.insert(id);
         let mut send = |payload| request(Request::Agent(payload));
-        let claim = send(json!({"op":"claim","worker":"terra-local","card":id}))?;
+        let claim = send(match model {
+            // An explicit Terra override is compatible with older servers.
+            OpenAiModel::Terra => json!({"op":"claim","worker":model.worker(),"card":id}),
+            OpenAiModel::Astra => {
+                json!({"op":NATIVE_FEATURE_CLAIM,"card":id,"feature":parent,"model":model.as_str()})
+            }
+        })?;
         if claim.is_null() {
             continue;
         }
@@ -820,6 +838,14 @@ fn drain_feature(
                 && claim["job"]["kind"] == kind,
             "unexpected scoped claim response for card #{id}; let the lease expire and reconcile"
         );
+        if claim["model"] != model.as_str() || claim["effort"] != OPENAI_EFFORT {
+            if let Some(session) = claim["session"].as_str() {
+                let _ = send(
+                    json!({"op":"release","session":session,"reason":"native assignment model or effort mismatch"}),
+                );
+            }
+            bail!("native assignment model or effort mismatch for card #{id}");
+        }
         if !process_claim(home, repo, base, claim, invoke, &mut send)? {
             // Do not spin on backoff or an ambiguous execution in a one-shot run.
             return Ok(());
@@ -1023,7 +1049,7 @@ mod tests {
     }
 
     fn claim(id: i64, kind: &str, inputs: Value) -> Value {
-        json!({"session":"private-token","card":{"id":id,"title":"fixture"},"job":{"kind":kind,"description":"task"},"skill":{},"inputs":inputs,"context":[]})
+        json!({"session":"private-token","card":{"id":id,"title":"fixture"},"job":{"kind":kind,"description":"task"},"skill":{},"inputs":inputs,"context":[],"model":"gpt-6.1-terra","effort":"xhigh"})
     }
 
     #[test]
@@ -1597,12 +1623,14 @@ mod tests {
             &home,
             &repo,
             &base,
-            50,
+            (50, DEFAULT_FEATURE_MODEL),
             &mut |request| match request {
                 Request::Board => Ok(json!({"cards":cards,"truncated":0})),
                 Request::Agent(msg) => match msg["op"].as_str().unwrap() {
-                    "claim" => {
+                    NATIVE_FEATURE_CLAIM => {
                         let id = msg["card"].as_i64().expect("exact card required");
+                        assert_eq!(msg["feature"], 50);
+                        assert_eq!(msg["model"], "gpt-6.3-astra");
                         claimed.push(id);
                         let kind = match id {
                             51 => "planning",
@@ -1612,6 +1640,7 @@ mod tests {
                         };
                         let mut reply = claim(id, kind, json!([]));
                         reply["card"]["parent_id"] = json!(50);
+                        reply["model"] = msg["model"].clone();
                         Ok(reply)
                     }
                     "heartbeat" => Ok(json!({})),
@@ -1672,7 +1701,7 @@ mod tests {
                 &home,
                 &repo,
                 &base,
-                parent,
+                (parent, OpenAiModel::Terra),
                 &mut |request| {
                     assert!(parent > 0 && matches!(request, Request::Board));
                     Ok(board.clone())
@@ -1692,7 +1721,7 @@ mod tests {
             &home,
             &repo,
             &base,
-            50,
+            (50, OpenAiModel::Terra),
             &mut |request| match request {
                 Request::Board => Ok(
                     json!({"cards":[feature_parent(), board_child(51, 50, "planning")], "truncated":0}),
@@ -1718,6 +1747,57 @@ mod tests {
     }
 
     #[test]
+    fn astra_drain_rejects_wrong_model_or_effort_before_work() -> Result<()> {
+        let (_temp, home, repo, base) = fixture();
+        for (model, effort) in [
+            ("gpt-6.1-terra", "xhigh"),
+            ("gpt-6.3-astra", "high"),
+            ("", "xhigh"),
+        ] {
+            let mut released = false;
+            let result = drain_feature(
+                &home,
+                &repo,
+                &base,
+                (50, OpenAiModel::Astra),
+                &mut |request| match request {
+                    Request::Board => Ok(
+                        json!({"cards":[feature_parent(), board_child(51, 50, "planning")], "truncated":0}),
+                    ),
+                    Request::Agent(msg) => match msg["op"].as_str().unwrap() {
+                        NATIVE_FEATURE_CLAIM => {
+                            let mut reply = claim(51, "planning", json!([]));
+                            reply["card"]["parent_id"] = json!(50);
+                            reply["model"] = json!(model);
+                            reply["effort"] = json!(effort);
+                            Ok(reply)
+                        }
+                        "release" => {
+                            assert_eq!(msg["session"], "private-token");
+                            released = true;
+                            Ok(json!({}))
+                        }
+                        op => panic!("unexpected operation {op}"),
+                    },
+                    _ => panic!("unexpected request"),
+                },
+                &mut || Ok(()),
+                &mut |_, _, _, _| panic!("must not invoke"),
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("model or effort mismatch")
+            );
+            assert!(released);
+            assert!(!home.join("runner-pending").exists());
+            assert!(!home.join("workspaces").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn feature_drain_stops_after_execution_without_delivery() -> Result<()> {
         let (_temp, home, repo, base) = fixture();
         for (kind, blocked) in [("planning", false), ("implementation", true)] {
@@ -1726,7 +1806,7 @@ mod tests {
                 &home,
                 &repo,
                 &base,
-                50,
+                (50, OpenAiModel::Terra),
                 &mut |request| match request {
                     Request::Board => Ok(
                         json!({"cards":[feature_parent(), board_child(51, 50, kind), board_child(52, 50, "planning")], "truncated":0}),

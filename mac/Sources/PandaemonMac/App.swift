@@ -50,11 +50,15 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "square.stack.3d.up.fill").foregroundColor(.accentColor)
+                let activeRoot = store.tree.topLevelRoot(of: store.currentID)?.id
                 Menu {
                     ForEach(store.tree.children(of: nil)) { root in
-                        Button(root.title) { store.open(root.id) }
+                        Button { store.open(root.id) } label: {
+                            if root.id == activeRoot { Label(root.title, systemImage: "checkmark") }
+                            else { Text(verbatim: root.title) }
+                        }
                     }
-                } label: { Text("Pandaemon").font(.headline) }
+                } label: { Text("Projects").font(.headline) }
                 .disabled(store.tree.children(of: nil).isEmpty)
                 Spacer()
                 if store.busy { ProgressView().controlSize(.small) }

@@ -173,6 +173,40 @@ fn prepare_review_apply_reopen_and_update_using_actual_protocol() {
 }
 
 #[test]
+fn project_create_rpc_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "1");
+    let create =
+        json!({"op":"project-create-v1","title":"Fixture root","actor":"Fixture operator"});
+    let before = server.value(Request::Show);
+    let request = |v: &Value| Request::Agent(v.clone());
+    let rejected = |server: &mut Server, v: &Value| match server.request(request(v)) {
+        Reply::Error(error) => error,
+        other => panic!("expected rejection: {other:?}"),
+    };
+    assert!(rejected(&mut server, &create).contains("not admitting"));
+    assert!(matches!(server.request(Request::Admit), Reply::Ok));
+    for token in [Value::Null, json!("fixture-session"), json!(false)] {
+        let mut payload = create.clone();
+        payload["session"] = token;
+        assert!(rejected(&mut server, &payload).contains("operator request"));
+    }
+    for (field, value) in [
+        ("title", json!(" ")),
+        ("actor", json!("")),
+        ("parent_id", json!(1)),
+        ("pause", json!("Normal")),
+        ("op", json!("project-create-v2")),
+    ] {
+        let mut payload = create.clone();
+        payload[field] = value;
+        rejected(&mut server, &payload);
+    }
+    assert_eq!(server.value(Request::Show), before);
+    assert_eq!(server.value(Request::Board)["total_cards"], 1);
+}
+
+#[test]
 fn invalid_or_oversized_requests_fail_closed_and_preserve_legacy_reads() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), "1");
