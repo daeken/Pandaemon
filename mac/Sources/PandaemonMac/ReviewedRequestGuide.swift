@@ -2,14 +2,16 @@ import AppKit
 import SwiftUI
 
 struct ReviewedRequestAction: View {
+    @EnvironmentObject private var store: Store
     let card: Card
     let hasUnsavedEdits: Bool
     @State private var request: ReviewedRequest?
 
     var body: some View {
-        if ReviewedRequest.offersGuide(for: card) {
+        let source = ReviewedRequest(card: card, tree: store.tree)
+        if source.supportsBuiltInWorkflow {
             VStack(alignment: .leading, spacing: 4) {
-                Button("Reviewed development guide…") { request = ReviewedRequest(card: card) }
+                Button("Reviewed development guide…") { request = source }
                 Text(hasUnsavedEdits ? "Uses the saved request only. Save your edits first if you want to include them."
                                      : "Prepare manual CLI commands. Nothing runs from the app.")
                     .font(.caption).foregroundColor(.secondary)
@@ -17,6 +19,9 @@ struct ReviewedRequestAction: View {
             .sheet(item: $request) { snapshot in
                 ReviewedRequestGuide(request: snapshot)
             }
+        } else if ReviewedRequest.isOrdinaryRequest(card) {
+            Text("The reviewed development guide is only available for requests on the built-in Pandaemon project.")
+                .font(.caption).foregroundColor(.secondary)
         }
     }
 }
@@ -33,7 +38,10 @@ private struct ReviewedRequestGuide: View {
 
     private var request: ReviewedRequest { commands.request }
     private var sourceIsCurrent: Bool {
-        store.selected.map { $0.id == request.id && $0.revision == request.card.revision && $0.hasOrdinaryContent } == true
+        store.selected.map {
+            $0.id == request.id && $0.revision == request.card.revision && $0.hasOrdinaryContent
+                && ReviewedRequest(card: $0, tree: store.tree).supportsBuiltInWorkflow
+        } == true
     }
 
     var body: some View {

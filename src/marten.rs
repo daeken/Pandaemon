@@ -205,13 +205,48 @@ struct Prepared {
     header: String,
     body: Value,
 }
-const TERRA: &str = "gpt-6.1-terra";
-const ASTRA: &str = "gpt-6.3-astra";
+pub(crate) const OPENAI_EFFORT: &str = "xhigh";
+
+/// Models supported by the direct OpenAI subscription transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenAiModel {
+    #[default]
+    Terra,
+    Astra,
+}
+
+impl OpenAiModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terra => "gpt-6.1-terra",
+            Self::Astra => "gpt-6.3-astra",
+        }
+    }
+
+    pub(crate) fn worker(self) -> &'static str {
+        match self {
+            Self::Terra => "terra-local",
+            Self::Astra => "astra-local",
+        }
+    }
+}
+
+impl std::str::FromStr for OpenAiModel {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name {
+            "gpt-6.1-terra" => Ok(Self::Terra),
+            "gpt-6.3-astra" => Ok(Self::Astra),
+            _ => Err("expected gpt-6.1-terra or gpt-6.3-astra"),
+        }
+    }
+}
 const FLASH: &str = "deepseek-flash";
 
 fn prepare_openai(
     secrets: &Path,
-    model: &str,
+    model: OpenAiModel,
     instructions: &str,
     input: &[Value],
 ) -> Result<Prepared> {
@@ -227,7 +262,7 @@ fn prepare_openai(
     Ok(Prepared {
         url: OPENAI,
         header: format!("Authorization: Bearer {token}"),
-        body: json!({"model":model,"instructions":instructions,"input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}}),
+        body: json!({"model":model.as_str(),"instructions":instructions,"input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":OPENAI_EFFORT}}),
     })
 }
 
@@ -236,9 +271,8 @@ fn prepare(secrets: &Path, provider: &str, input: &Value) -> Result<Prepared> {
         "openai" => {
             let prompt = text_field(input, "prompt", MAX_BODY)?;
             let model = match input.get("model") {
-                None => TERRA,
-                Some(Value::String(name)) if name == ASTRA => ASTRA,
-                Some(Value::String(name)) if name == TERRA => TERRA,
+                None => OpenAiModel::default(),
+                Some(Value::String(name)) => name.parse().map_err(anyhow::Error::msg)?,
                 _ => anyhow::bail!("expected gpt-6.1-terra or gpt-6.3-astra"),
             };
             prepare_openai(
@@ -476,12 +510,12 @@ fn contains_value(value: &Value, needle: &str) -> bool {
     }
 }
 
-pub(crate) fn worker_openai(
+fn prepare_worker_openai(
     secrets: &Path,
+    model: OpenAiModel,
     instructions: &str,
     input: &[Value],
-    heartbeat: &mut dyn FnMut() -> Result<()>,
-) -> Result<String> {
+) -> Result<Prepared> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -492,7 +526,7 @@ pub(crate) fn worker_openai(
             ProviderFailure::Credentials
         );
     }
-    let prepared = prepare_openai(secrets, TERRA, instructions, input)
+    let prepared = prepare_openai(secrets, model, instructions, input)
         .map_err(|_| ProviderFailure::Credentials)?;
     let token = prepared
         .header
@@ -502,6 +536,21 @@ pub(crate) fn worker_openai(
         !contains_value(&prepared.body, token),
         ProviderFailure::Credentials
     );
+    Ok(prepared)
+}
+
+pub(crate) fn worker_openai(
+    secrets: &Path,
+    model: OpenAiModel,
+    instructions: &str,
+    input: &[Value],
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    let prepared = prepare_worker_openai(secrets, model, instructions, input)?;
+    let token = prepared
+        .header
+        .strip_prefix("Authorization: Bearer ")
+        .expect("OpenAI bearer header");
     let raw = transport_with_heartbeat(&prepared, heartbeat)?;
     let text = parse_openai(&raw)?["text"]
         .as_str()
@@ -862,6 +911,30 @@ mod tests {
     }
 
     #[test]
+    fn worker_request_uses_selected_model_and_xhigh() -> Result<()> {
+        let dir = fixture();
+        put(
+            dir.path(),
+            "openai.json",
+            &json!({"accessToken":"synthetic-worker-token", "scope":SCOPE, "expiresAt":i64::MAX})
+                .to_string(),
+        );
+        let input = [json!({"role":"user","content":"test task"})];
+        for (model, name) in [
+            (OpenAiModel::default(), "gpt-6.1-terra"),
+            (OpenAiModel::Astra, "gpt-6.3-astra"),
+        ] {
+            let prepared = prepare_worker_openai(dir.path(), model, "worker instructions", &input)?;
+            assert_eq!(prepared.url, OPENAI);
+            assert_eq!(
+                prepared.body,
+                json!({"model":name,"instructions":"worker instructions","input":input,"tools":[],"store":false,"stream":true,"reasoning":{"effort":"xhigh"}})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_refuses_to_send_credential_in_context() -> Result<()> {
         let dir = fixture();
         let en =
@@ -870,6 +943,7 @@ mod tests {
         put(dir.path(), "openai.json", &en);
         let error = worker_openai(
             dir.path(),
+            OpenAiModel::Astra,
             "test",
             &[json!({"role":"user","content":"do not send synthetic-worker-token"})],
             &mut || Ok(()),
@@ -878,7 +952,8 @@ mod tests {
         assert_eq!(error.downcast_ref(), Some(&ProviderFailure::Credentials));
         fs::rename(dir.path().join("openai.json"), dir.path().join("other"))?;
         std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("openai.json"))?;
-        let error = worker_openai(dir.path(), "test", &[], &mut || Ok(())).unwrap_err();
+        let error =
+            worker_openai(dir.path(), OpenAiModel::Terra, "test", &[], &mut || Ok(())).unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&ProviderFailure::Credentials));
         Ok(())
     }

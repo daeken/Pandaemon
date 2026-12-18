@@ -1,7 +1,7 @@
 //! Opt-in, single-feature controller. The native worker never owns hosted
 //! verification credentials, and this path never claims release work.
 
-use crate::protocol::Request;
+use crate::{marten::OpenAiModel, protocol::Request};
 use anyhow::{Context, Result, bail, ensure};
 use panda_board::{Dependency, Product};
 use serde::{Deserialize, Serialize};
@@ -570,6 +570,7 @@ struct Controller<'a> {
     repo: PathBuf,
     base: &'a str,
     feature: i64,
+    model: OpenAiModel,
     state: PathBuf,
 }
 
@@ -858,7 +859,13 @@ impl Backend for Controller<'_> {
     }
 
     fn native(&mut self) -> Result<()> {
-        crate::runner::run_feature_once(self.home, &self.repo, self.base, self.feature)
+        crate::runner::run_feature_once_with_model(
+            self.home,
+            &self.repo,
+            self.base,
+            self.feature,
+            self.model,
+        )
     }
 
     fn request(&mut self, request: Request) -> Result<Value> {
@@ -1008,6 +1015,25 @@ fn with_publish_heartbeat<T>(
 /// Run the reviewed feature pipeline once. Passing `promote` authorizes only
 /// the verified Git fast-forward, never a release claim or deployment.
 pub fn run(home: &Path, repo: &Path, base: &str, feature: i64, promote: bool) -> Result<Report> {
+    run_with_model(
+        home,
+        repo,
+        base,
+        feature,
+        promote,
+        crate::runner::DEFAULT_FEATURE_MODEL,
+    )
+}
+
+/// Select the subscription model for this run's native phase only.
+pub fn run_with_model(
+    home: &Path,
+    repo: &Path,
+    base: &str,
+    feature: i64,
+    promote: bool,
+    model: OpenAiModel,
+) -> Result<Report> {
     ensure!(
         feature > 1 && full_oid(base),
         "develop needs a feature ID and a full lowercase 40-character base commit SHA"
@@ -1029,6 +1055,7 @@ pub fn run(home: &Path, repo: &Path, base: &str, feature: i64, promote: bool) ->
         repo,
         base,
         feature,
+        model,
         state,
     };
     feature_active(&board(&mut controller)?, feature)?;

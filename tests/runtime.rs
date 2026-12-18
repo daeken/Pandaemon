@@ -52,7 +52,9 @@ impl Server {
         Self::with_binary(SERVER.as_ref())
     }
     fn with_binary(binary: &std::path::Path) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::in_directory(tempfile::tempdir().unwrap(), binary)
+    }
+    fn in_directory(dir: TempDir, binary: &std::path::Path) -> Self {
         let (child, input, output) = Self::spawn(&dir, 1, binary);
         let mut server = Self {
             dir,
@@ -85,7 +87,10 @@ impl Server {
             0,
             "server exited unexpectedly"
         );
-        assert!(line.ends_with('\n') && line.len() <= 900_001, "invalid reply frame");
+        assert!(
+            line.ends_with('\n') && line.len() <= 900_001,
+            "invalid reply frame"
+        );
         serde_json::from_str(&line).unwrap()
     }
     fn value(&mut self, request: Request) -> Value {
@@ -135,6 +140,177 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn imported_root_is_ordinary_even_when_ready_and_does_not_pause_development() {
+    // Seed the two roots offline, then use the real operator RPC to import.
+    let dir = tempfile::tempdir().unwrap();
+    let project = {
+        use panda_board::{Attribution, Board};
+        let mut board = Board::open(dir.path().join("board.sqlite")).unwrap();
+        let fixture = Attribution::new("fixture");
+        assert_eq!(
+            board
+                .create_project("Renamed development", &fixture)
+                .unwrap()
+                .id,
+            1
+        );
+        // Titles are not project identity.
+        board.create_project("Pandaemon", &fixture).unwrap().id
+    };
+    let mut s = Server::in_directory(dir, SERVER.as_ref());
+    s.update(project, None, Some("paused"));
+    let spec_ref = json!({"source":"example.md","digest":"v1"});
+    let prepare = s.agent(json!({
+        "op":"spec-operation-prepare-v1", "project_id":project, "kind":"InitialBoard", "actor":"fixture",
+        "spec":{"reference":spec_ref,"requirements":[
+            ["group",{"kind":"Scope","parent":null,"title":"Example group","content":{"description":"","acceptance_checks":[]}}],
+            ["leaf",{"kind":"Leaf","parent":"group","title":"Example leaf","content":{"description":"Example source description","acceptance_checks":["Observe result"]}}]
+        ]},
+        "observations":{"spec":spec_ref,"repo":{"repository":"example-repo","commit":"example-commit"},"requirements":{}}
+    }));
+    assert_eq!(prepare["ok"], true, "{prepare}");
+    let approved = s.agent(json!({
+        "op":"spec-operation-approve-v1", "operation_id":prepare["operation"]["card"]["id"],
+        "review_token":prepare["review_token"], "actor":"fixture"
+    }));
+    assert_eq!(approved["ok"], true, "{approved}");
+    let group = approved["approval"]["created"]["group"].as_i64().unwrap();
+    let leaf = approved["approval"]["created"]["leaf"].as_i64().unwrap();
+    let old = s.card(leaf);
+    assert_eq!(old["parent_id"], group);
+    let edited = s.agent(json!({
+        "op":"ordinary-card-update-v1","id":leaf,"expected_revision":old["revision"],
+        "column":"Backlog","title":"Edited example","actor":"fixture",
+        "content":{"description":"Edited example description","acceptance_checks":["Observe edited result"]}
+    }));
+    assert_eq!(edited["id"], leaf);
+    let added = s.agent(json!({
+        "op":"ordinary-card-add-v1","parent":group,"column":"Backlog","title":"Example follow-up","actor":"fixture","content":{}
+    }))["id"].as_i64().unwrap();
+    assert!(
+        s.card(leaf)["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("paused"))
+    );
+
+    let new_feature = json!({"op":GUARDED_FEATURE_OP,"id":"scope-fixture","title":"Built-in feature","actor":"fixture"});
+    let mut targeted = new_feature.clone();
+    targeted["project_id"] = json!(project);
+    let before = s.value(Request::Board);
+    assert!(s.error(Request::Agent(targeted)).contains("built-in only"));
+    assert_eq!(s.value(Request::Board), before);
+    let feature = s.agent(new_feature);
+    let feature_id = feature["feature"].as_i64().unwrap();
+    let planner = feature["planning"].as_i64().unwrap();
+    assert_eq!(s.card(feature_id)["parent_id"], 1);
+    let next = json!({"op":"claim","worker":"local-test-worker"});
+    let assignment = s.agent(next.clone());
+    assert_eq!(assignment["card"]["id"], planner);
+    assert_eq!(assignment["inputs"], json!([]));
+
+    s.update(project, None, Some("normal"));
+    for id in [leaf, added] {
+        let card = s.card(id);
+        assert_eq!(card["reasons"], json!([])); // ordinarily ready, not a development job
+        assert!(card.get("key").is_none() && card.get("kind").is_none());
+        assert_eq!(s.claim(id), Value::Null);
+    }
+    assert_eq!(s.agent(next.clone()), Value::Null);
+    let history = s.value(Request::History { id: leaf });
+    assert_eq!(history["card"]["title"], "Edited example");
+    assert_eq!(
+        history["card"]["ordinary_content"]["description"],
+        "Edited example description"
+    );
+    for field in ["attempts", "events", "products"] {
+        assert_eq!(history[field], json!([]));
+    }
+    assert!(
+        s.error(Request::Agent(
+            json!({"op":"release-evidence-v1","card":leaf})
+        ))
+        .contains("outside the built-in")
+    );
+
+    let ordinary = s.value(Request::Add {
+        parent: 1,
+        title: "Local development work".into(),
+        actor: "fixture".into(),
+        column: "Backlog".into(),
+    });
+    let ordinary_assignment = s.agent(next);
+    assert_eq!(ordinary_assignment["card"]["id"], ordinary["id"]);
+    assert_eq!(ordinary_assignment["job"]["kind"], "implementation");
+    assert_eq!(ordinary_assignment["inputs"], json!([]));
+    assert_eq!(ordinary_assignment["context"], json!([]));
+}
+
+#[test]
+fn a_pinned_delivery_from_another_root_is_not_an_assignment_input() {
+    use panda_board::{Attribution, Board, Column, Dependency};
+    let dir = tempfile::tempdir().unwrap();
+    let target = {
+        // Synthetic historical data built with the generic Board API, which
+        // does not give every application the Pandaemon-specific scope rule.
+        let mut board = Board::open(dir.path().join("board.sqlite")).unwrap();
+        let actor = Attribution::new("fixture");
+        let builtin = board.create_project("Development", &actor).unwrap().id;
+        let separate = board.create_project("Example", &actor).unwrap().id;
+        let mut upstream = None;
+        for (parent, title) in [
+            (separate, "Example producer"),
+            (builtin, "Derived output"),
+            (builtin, "Consumer"),
+        ] {
+            let card = board
+                .create_card(parent, title, Column::Backlog, &actor)
+                .unwrap();
+            if let Some(card_id) = upstream {
+                board
+                    .add_dependency(
+                        card.id,
+                        card.revision,
+                        Dependency::Delivery {
+                            card_id,
+                            name: "sample".into(),
+                        },
+                        &actor,
+                    )
+                    .unwrap();
+            }
+            if title != "Consumer" {
+                let claim = board.claim(card.id, "fixture", 0, 100).unwrap();
+                board
+                    .finish(
+                        &claim,
+                        "sample",
+                        "example",
+                        "Synthetic result",
+                        "Example check",
+                        1,
+                    )
+                    .unwrap();
+            }
+            upstream = Some(card.id);
+        }
+        upstream.unwrap()
+    };
+    let mut s = Server::in_directory(dir, SERVER.as_ref());
+    assert!(
+        s.error(Request::Agent(
+            json!({"op":"claim","worker":"fixture","card":target})
+        ))
+        .contains("outside the built-in")
+    );
+    assert_eq!(
+        s.value(Request::History { id: target })["events"],
+        json!([])
+    );
 }
 
 fn session(assignment: &Value) -> &str {
@@ -445,6 +621,72 @@ fn sessions_are_scoped_paused_fenced_and_absent_from_history() {
             .to_string()
             .contains(&token)
     );
+}
+
+#[test]
+fn native_feature_claim_pins_model_and_attributes_each_attempt() {
+    let mut s = Server::new();
+    bootstrap(&mut s);
+    let seed = s.agent(json!({"op":GUARDED_FEATURE_OP,"id":"model-selection","title":"Model selection fixture","actor":"fixture"}));
+    let other = s.agent(json!({"op":GUARDED_FEATURE_OP,"id":"other-feature","title":"Second fixture","actor":"fixture"}));
+    let plan = seed["planning"].as_i64().unwrap();
+    let request = json!({"op":"claim-native-feature-v1","model":"gpt-6.3-astra","card":plan,"feature":seed["feature"]});
+    for (field, bad) in [
+        ("model", json!("deepseek-flash")),
+        ("model", Value::Null),
+        ("card", Value::Null),
+        ("feature", json!(1)),
+        ("session", json!("forged")),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = bad;
+        s.error(Request::Agent(invalid));
+    }
+    s.error(Request::Agent(
+        json!({"op":"claim","model":"gpt-6.3-astra","worker":"legacy","card":plan}),
+    ));
+    let mut wrong_parent = request.clone();
+    wrong_parent["feature"] = other["feature"].clone();
+    assert!(s.agent(wrong_parent).is_null());
+    assert_eq!(
+        s.value(Request::History { id: plan })["attempts"],
+        json!([])
+    );
+
+    let astra = s.agent(request);
+    assert_eq!(astra["model"], "gpt-6.3-astra");
+    assert_eq!(astra["effort"], "xhigh");
+    let pinned = s.agent(json!({"op":"call_tool","session":session(&astra),"name":"assignment","model":"gpt-6.1-terra"}));
+    assert_eq!(pinned["model"], astra["model"]);
+    assert_eq!(pinned["effort"], astra["effort"]);
+    assert_eq!(pinned["generation"], astra["generation"]);
+    s.agent(json!({"op":"release","session":session(&astra),"reason":"fixture retry"}));
+    let terra = s.claim(plan);
+    assert_eq!(terra["model"], "gpt-6.1-terra");
+    assert_eq!(terra["effort"], "xhigh");
+    assert_ne!(astra["generation"], terra["generation"]);
+    let history = s.value(Request::History { id: plan });
+    for (i, (assignment, worker)) in [(&astra, "astra-local"), (&terra, "local-test-worker")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(history["attempts"][i]["worker"], worker);
+        assert_eq!(
+            history["attempts"][i]["generation"],
+            assignment["generation"]
+        );
+        let attempt_id = json!(format!("{plan}:{}", assignment["generation"]));
+        let event = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "assignment" && event["attempt_id"] == attempt_id)
+            .unwrap();
+        assert_eq!(event["actor"], worker);
+        assert_eq!(event["payload"]["model"], assignment["model"]);
+        assert_eq!(event["payload"]["effort"], assignment["effort"]);
+        assert!(!history.to_string().contains(session(assignment)));
+    }
 }
 
 #[test]

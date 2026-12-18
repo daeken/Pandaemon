@@ -4,7 +4,7 @@
 //! the provider credential path, or worker environment. The caller must keep
 //! credentials out of the checkout/prompts and prevent concurrent local mutation
 //! of the worktree; path checks are not a sandbox for an adversarial local user.
-use crate::marten::{self, ProviderFailure};
+use crate::marten::{self, OpenAiModel, ProviderFailure};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,6 +60,24 @@ pub fn invoke(
     writable: bool,
     heartbeat: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
+    invoke_with_model(
+        secrets,
+        path,
+        prompt,
+        writable,
+        heartbeat,
+        OpenAiModel::default(),
+    )
+}
+
+pub(crate) fn invoke_with_model(
+    secrets: &Path,
+    path: &Path,
+    prompt: &str,
+    writable: bool,
+    heartbeat: &mut dyn FnMut() -> Result<()>,
+    model: OpenAiModel,
+) -> Result<String> {
     let worktree = open_for_turns(path, writable, heartbeat)?;
     let setup = |category, action| Diagnostic::new(category, 0, action);
     let secrets_root = secrets
@@ -76,7 +94,7 @@ pub fn invoke(
         prompt,
         heartbeat,
         |instructions, input, heartbeat| {
-            marten::worker_openai(&secrets_root, instructions, input, heartbeat)
+            marten::worker_openai(&secrets_root, model, instructions, input, heartbeat)
         },
     )
 }

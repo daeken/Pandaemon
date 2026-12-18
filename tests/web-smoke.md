@@ -77,6 +77,18 @@ PASS disposable Pandaemon web smoke
 
 The default Mac suite reported 98 tests, 4 opt-in skips, 0 failures. The existing offline `cargo test --locked --offline --test recovery web_cli:: -- --test-threads=1` reported 4 passed under loopback-only networking. No production code, live board or service, real credential, or Keruba was used for this proof.
 
+## Shared-board project switching without a server
+
+```sh
+bash scripts/tests/web-project-switching.sh /absolute/path/to/node_modules \
+  /absolute/path/to/chromium_headless_shell-*/chrome-headless-shell-mac-arm64/chrome-headless-shell
+swift test --package-path mac --filter 'ProjectSwitchingTests|ReviewedRequestTests'
+```
+
+The browser runs production UI assets under a deny-all-network sandbox with intercepted, synthetic API responses. No Pandaemon CLI, server, deployment, worker, or credentials are used. A single board response contains two top-level roots. The test checks an empty secondary root, stable links and rejection of cross-project card links, separated Add and Edit drafts (including a save that completes after switching), and the secondary root’s prepared and reopened spec review. An inconsistent stored review never shows approval controls.
+
+The Mac tests exercise the real board decoder and Store with synthetic data, including switching to and refreshing an empty secondary root, preserving primary drafts and clearing stale selection, plus preventing reviewed-development commands for secondary and unproven roots. They do not launch the Mac app or start a Pandaemon server.
+
 ## Google Chrome / CDP diagnostics
 
 The original invocation, `bash scripts/tests/web-smoke.sh target/debug`, still runs the ordinary board workflow using the installed Google Chrome and DevTools **pipes** (no remote debugging TCP port). `WEB_SMOKE_CHROME` can select a different existing binary outside the protected home; the default is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. After bounded HTTP readiness, Chrome separately loads the unauthenticated stylesheet before enabling the DevTools request gate and authenticating. This distinguishes bridge readiness from browser startup.

@@ -14,7 +14,7 @@ struct CardDetail: View {
                 HStack {
                     Text("Card #\(card.id)").font(.headline)
                     Spacer()
-                    Button { store.selectedID = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+                    Button { store.clearSelection() } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {

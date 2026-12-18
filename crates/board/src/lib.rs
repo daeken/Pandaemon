@@ -270,6 +270,21 @@ impl Board {
             attribution,
         )
     }
+    /// Create an independent Backlog root, paused from its first revision.
+    pub fn create_paused_project(
+        &mut self,
+        title: &str,
+        attribution: &Attribution,
+    ) -> Result<Card> {
+        self.create(
+            None,
+            title,
+            Column::Backlog,
+            Pause::Paused,
+            &ContentPatch::default(),
+            attribution,
+        )
+    }
     pub fn create_card(
         &mut self,
         parent_id: Id,
@@ -330,6 +345,18 @@ impl Board {
             ensure!(
                 !spec_cards::is_operation(&tx, parent)?,
                 "spec operation cards cannot have children"
+            );
+        } else if pause == Pause::Paused {
+            // The operator create path checks for duplicates under the same
+            // write lock as the insert and initial revision.
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cards WHERE parent_id IS NULL AND title = ?1)",
+                [title],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !exists,
+                "a top-level project with this title already exists"
             );
         }
         tx.execute(

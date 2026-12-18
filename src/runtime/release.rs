@@ -155,6 +155,7 @@ fn guarded(
 }
 
 pub fn evidence(board: &Board, id: i64) -> Result<Evidence> {
+    require_builtin_project(board, id)?;
     let db = database()?;
     let task = job(&db, id)?;
     ensure!(
@@ -165,7 +166,11 @@ pub fn evidence(board: &Board, id: i64) -> Result<Evidence> {
 }
 
 pub(super) fn resolve(board: &Board, db: &Connection, id: i64, task: &Job) -> Result<Evidence> {
+    require_builtin_project(board, id)?;
     let mut inputs = deliveries(board, id)?;
+    for product in &inputs {
+        require_builtin_project(board, product.card_id)?;
+    }
     let is_guarded = task.feature.is_some();
     ensure!(
         inputs.len() == if is_guarded { 3 } else { 2 },
@@ -193,6 +198,9 @@ pub(super) fn resolve(board: &Board, db: &Connection, id: i64, task: &Job) -> Re
     if is_guarded {
         guarded(board, db, id, task, &inputs, integrated, verified)?;
     }
+    // Keep the specific build and graph diagnostics above. Check every
+    // transitive pin before constructing or returning any release evidence.
+    check_input_scope(board, &inputs)?;
     inputs.sort_by_key(|p| p.id);
     // A guarded receipt must match the evidence actually submitted, not a
     // successor verification of the same SHA. The existing journal and wire

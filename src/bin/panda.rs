@@ -87,6 +87,9 @@ enum Action {
     Workspace(LocalWorkspace),
     /// Show the board.
     Board,
+    /// Manage top-level projects on this board (operator only).
+    #[command(subcommand)]
+    Project(ProjectAction),
     /// Serve a private, loopback-only board and card editor until stopped.
     Web,
     /// Plan a new reviewed feature. Reuse its ID to retrieve the same cards.
@@ -206,6 +209,9 @@ enum Action {
         /// Exact local GitHub base commit (full 40-character SHA).
         #[arg(long)]
         base: String,
+        /// Native model for this run only (default: gpt-6.3-astra, always xhigh).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<pandaemon::marten::OpenAiModel>,
         /// Fast-forward main only after successful hosted verification.
         #[arg(long)]
         promote: bool,
@@ -270,6 +276,10 @@ enum Action {
         #[arg(long, requires = "once", conflicts_with_all = ["self_deploy", "codex"],
               value_parser = clap::value_parser!(i64).range(1..))]
         feature_card: Option<i64>,
+        /// Native model for scoped --once work only (default: gpt-6.3-astra, always xhigh).
+        #[arg(long, value_name = "MODEL", requires_all = ["feature_card", "once"],
+              conflicts_with_all = ["self_deploy", "codex"])]
+        model: Option<pandaemon::marten::OpenAiModel>,
     },
 }
 
@@ -516,6 +526,17 @@ fn claim(home: &Path, worker: String, card: Option<i64>, ticket: &Path) -> Resul
     }
 }
 
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// Create an independent, paused Backlog project without seeding work.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        actor: String,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if std::env::var_os("PANDA_SESSION").is_some()
@@ -602,6 +623,10 @@ fn main() -> Result<()> {
             },
         )?,
         Action::Board => local::board(&home, Request::Board)?,
+        Action::Project(ProjectAction::Create { title, actor }) => agent(
+            &home,
+            json!({"op": pandaemon::protocol::PROJECT_CREATE_OP, "title": title, "actor": actor}),
+        )?,
         Action::Web => return web::serve(&home),
         Action::Feature {
             id,
@@ -717,8 +742,19 @@ fn main() -> Result<()> {
             repo,
             base,
             promote,
+            model,
         } => {
-            let report = pandaemon::pipeline::run(&home, &repo, &base, feature_card, promote)?;
+            let report = match model {
+                None => pandaemon::pipeline::run(&home, &repo, &base, feature_card, promote),
+                Some(model) => pandaemon::pipeline::run_with_model(
+                    &home,
+                    &repo,
+                    &base,
+                    feature_card,
+                    promote,
+                    model,
+                ),
+            }?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             ensure!(
                 report.passed(),
@@ -779,9 +815,15 @@ fn main() -> Result<()> {
             codex,
             once,
             feature_card,
+            model,
         } => {
             if let Some(parent) = feature_card {
-                return pandaemon::runner::run_feature_once(&home, &repo, &base, parent);
+                return match model {
+                    None => pandaemon::runner::run_feature_once(&home, &repo, &base, parent),
+                    Some(model) => pandaemon::runner::run_feature_once_with_model(
+                        &home, &repo, &base, parent, model,
+                    ),
+                };
             }
             let codex = codex
                 .map(|path| {
@@ -864,6 +906,70 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(&args[..6]).is_err());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--self-deploy"])).is_err());
+    }
+
+    #[test]
+    fn model_override_is_native_feature_scoped() {
+        use pandaemon::marten::OpenAiModel;
+        let develop = [
+            "panda",
+            "develop",
+            "--feature-card",
+            "7",
+            "--repo",
+            ".",
+            "--base",
+            "aaa",
+        ];
+        let run = [
+            "panda",
+            "run",
+            "--repo",
+            ".",
+            "--once",
+            "--feature-card",
+            "7",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(develop).unwrap().command,
+            Action::Develop { model: None, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(run).unwrap().command,
+            Action::Run { model: None, .. }
+        ));
+        for model in [OpenAiModel::Astra, OpenAiModel::Terra] {
+            let extra = ["--model", model.as_str()];
+            assert!(
+                matches!(Cli::try_parse_from(develop.into_iter().chain(extra)).unwrap().command, Action::Develop {model: Some(got), ..} if got == model)
+            );
+            assert!(
+                matches!(Cli::try_parse_from(run.into_iter().chain(extra)).unwrap().command, Action::Run {model: Some(got), ..} if got == model)
+            );
+        }
+        assert!(
+            Cli::try_parse_from(develop.into_iter().chain(["--model", "deepseek-flash"])).is_err()
+        );
+        assert!(Cli::try_parse_from(run.into_iter().chain(["--model", "unknown"])).is_err());
+        let model = ["--model", "gpt-6.3-astra"];
+        for flags in [
+            &[][..],
+            &["--once"],
+            &["--feature-card", "7"],
+            &["--once", "--feature-card", "7", "--codex", "codex"],
+            &["--once", "--feature-card", "7", "--self-deploy"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    run[..4]
+                        .iter()
+                        .copied()
+                        .chain(model)
+                        .chain(flags.iter().copied())
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
