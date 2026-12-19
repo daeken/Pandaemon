@@ -46,6 +46,14 @@ At **Top level**, try “Help me start a garden planner. What should we decide f
 
 Sending a message uses Pandaemon’s OpenAI subscription sign-in and can consume usage even on a paused board. The agent sees a bounded excerpt of that conversation plus project titles and IDs at Top level, or the selected card’s details and immediate child summaries elsewhere. It does not inspect repositories or run commands. Conversations are stored locally with the board and visible to other operators. Don’t put credentials in messages or cards.
 
+### Move a card or start work
+
+On an ordinary project board, drag a card to an available column or use **Move to**. Moving a card organizes the board; it does not send a model request. In Progress and Done are not manual drop targets. Project roots, spec operations and the built-in development queue have separate controls.
+
+To act on an Idea, choose **Start Work** on the card, or ask its board agent “Start work on the calendar idea.” Check the exact card and confirm. If the project is paused, authorizing one turn leaves it paused. A pause lower in the tree or an unmet dependency still prevents work.
+
+One turn sends the selected card’s details to OpenAI. It can produce a written result, ask for clarification or create up to twelve child Ideas. It cannot browse, run commands, edit a repository, or automatically start those children. Review the result on the card. A result is not a verified completion. If a request is interrupted, refresh and check the attempt before starting another turn.
+
 To prepare a board review from a pinned local Markdown spec, see [offline spec intake](docs/spec-intake.md). Generating the inputs does not write to the board.
 
 ### Ordinary card content

@@ -12,6 +12,7 @@ use std::{
 };
 
 pub mod board_chat;
+pub mod card_action;
 pub mod spec_cards;
 pub mod spec_proposal;
 
@@ -1148,6 +1149,7 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
     }
     spec_cards::initialize_schema(&tx)?;
     board_chat::validate_schema(&tx)?;
+    card_action::initialize_schema(&tx)?;
     if version == 0 {
         tx.pragma_update(None, "user_version", STORAGE_SCHEMA_VERSION)?;
     }
@@ -1518,6 +1520,9 @@ fn eligibility(conn: &Connection, id: Id, now: i64) -> Result<Eligibility> {
     if active {
         reasons.push("active claim".into());
     }
+    if card_action::has_reservation(conn, id)? {
+        reasons.push("explicit card turn reserved".into());
+    }
     if card.column == Column::InProgress {
         let has_claim: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE card_id=?1 AND ended=0)",
@@ -1528,6 +1533,13 @@ fn eligibility(conn: &Connection, id: Id, now: i64) -> Result<Eligibility> {
             reasons.push("in-progress card has no recoverable claim".into());
         }
     }
+    dependency_reasons(conn, id, &mut reasons)?;
+    Ok(Eligibility {
+        eligible: reasons.is_empty(),
+        reasons,
+    })
+}
+fn dependency_reasons(conn: &Connection, id: Id, reasons: &mut Vec<String>) -> Result<()> {
     let mut s=conn.prepare("SELECT target_id,kind,name FROM dependencies WHERE card_id=?1 ORDER BY target_id,kind,name")?;
     let mut rows = s.query([id])?;
     while let Some(r) = rows.next()? {
@@ -1561,10 +1573,7 @@ fn eligibility(conn: &Connection, id: Id, now: i64) -> Result<Eligibility> {
             _ => bail!("unknown dependency type"),
         }
     }
-    Ok(Eligibility {
-        eligible: reasons.is_empty(),
-        reasons,
-    })
+    Ok(())
 }
 fn resolved_inputs(conn: &Connection, card_id: Id) -> Result<Vec<Input>> {
     let mut s=conn.prepare("SELECT DISTINCT p.id,p.revision FROM dependencies d JOIN outputs o ON o.card_id=d.target_id AND o.name=d.name JOIN products p ON p.id=o.product_id WHERE d.card_id=?1 AND d.kind='delivery' ORDER BY p.id")?;

@@ -219,6 +219,307 @@ function breadcrumbs(project) {
   }
   return crumb;
 }
+// Menus and drag/drop share the exact same move path and revision guard.
+const moveColumns = lanes.filter(([, key]) => !['in_progress', 'done'].includes(key));
+let draggedCard, cardAction;
+const actionWrites = new Map();
+const uncertainWork = new Map();
+const ordinaryCard = card => {
+  if (!card || card.spec_operation || !validId(card.parent_id) || !editable(card) || (card.kind && card.kind !== 'card')) return false;
+  const lineage = ancestry(card);
+  const [root] = lineage;
+  return root?.id !== 1 && root?.parent_id === null && !lineage.some(node => node.spec_operation ||
+    (node.kind && node.kind !== 'card' && !(node === root && node.kind === 'project')));
+};
+const movableCard = card => !readOnly && ordinaryCard(card) && moveColumns.some(([, key]) => key === column(card));
+const startableCard = card => !readOnly && ordinaryCard(card) && column(card) === 'ideas';
+const isPaused = card => card?.paused === true || String(card?.pause).toLowerCase() === 'paused';
+const moveOptions = card => movableCard(card) ? moveColumns.filter(([, key]) => key !== column(card) &&
+  (key !== 'ready' || !ancestry(card).some(isPaused))) : [];
+const routeIncludes = (route, card) => !route.outOfScope && (route.selectedId === card.id ||
+  (route.project === 'all' ? !cards.has(card.parent_id) : route.project === card.parent_id));
+function cardActions(card, details = false) {
+  const actions = el('div', 'card-actions');
+  const options = moveOptions(card);
+  if (options.length) {
+    const summary = el('summary', 'button quiet', 'Move to');
+    summary.setAttribute('aria-label', `Move to another column: ${card.title}`);
+    const choices = el('div', 'move-choices', ...options.map(([label, key]) => button(label, () => {
+      menu.open = false;
+      summary.focus();
+      requestMove(card, key);
+    })));
+    const menu = el('details', 'move-menu', summary, choices);
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && menu.open) {
+        event.preventDefault();
+        menu.open = false;
+        summary.focus();
+      }
+    });
+    actions.append(menu);
+  }
+  if (startableCard(card)) actions.append(button('Start Work', () => openCardAction(card, 'work'), 'primary'));
+  if (details && ordinaryCard(card)) actions.append(button('View work result', () => openCardAction(card, 'result')));
+  return actions.childElementCount ? actions : null;
+}
+function clearDrag() {
+  draggedCard = undefined;
+  for (const lane of view.querySelectorAll('.lane.drop-target, .lane.drop-active')) lane.classList.remove('drop-target', 'drop-active');
+}
+function setupDrag(tile, card) {
+  if (!moveOptions(card).length) return;
+  tile.draggable = true;
+  tile.addEventListener('dragstart', event => {
+    if (event.target !== tile || !event.dataTransfer || actionWrites.has(card.id) || !routeIncludes(readRoute(), card)) {
+      event.preventDefault();
+      return;
+    }
+    draggedCard = card;
+    event.dataTransfer.setData('text/plain', `Card #${card.id}: ${card.title}`);
+    event.dataTransfer.effectAllowed = 'move';
+    for (const [, key] of moveOptions(card)) view.querySelector(`.lane-${key}`)?.classList.add('drop-target');
+  });
+  tile.addEventListener('dragend', clearDrag);
+}
+function setupDrop(lane, key) {
+  const accepts = () => draggedCard && routeIncludes(readRoute(), draggedCard) &&
+    moveOptions(draggedCard).some(([, target]) => target === key);
+  lane.addEventListener('dragover', event => {
+    if (!accepts()) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    lane.classList.add('drop-active');
+  });
+  lane.addEventListener('dragleave', event => {
+    if (!lane.contains(event.relatedTarget)) lane.classList.remove('drop-active');
+  });
+  lane.addEventListener('drop', event => {
+    if (!accepts()) return;
+    event.preventDefault();
+    const card = draggedCard;
+    clearDrag();
+    requestMove(card, key);
+  });
+}
+
+function workResponse(value, id) {
+  const card = value?.card;
+  const attempt = value?.attempt;
+  if (card?.id !== id || !validId(card.parent_id) || !validId(card.revision) || typeof card.title !== 'string' ||
+      typeof card.description !== 'string' || !Array.isArray(card.acceptance_checks) ||
+      card.acceptance_checks.some(check => typeof check !== 'string') || !lanes.some(([, key]) => key === column(card)) ||
+      !['inherit', 'paused', 'normal', 'high'].includes(card.pause) ||
+      (attempt !== null && (attempt?.card_id !== id || !['running', 'finished', 'expired', 'interrupted'].includes(attempt.status) ||
+        (attempt.summary !== null && typeof attempt.summary !== 'string') ||
+        !Array.isArray(attempt.children) || attempt.children.length > 12 || attempt.children.some(child => !validId(child) || child === id) ||
+        (attempt.blocked !== null && typeof attempt.blocked !== 'boolean')))) throw new Error('Invalid card work response.');
+  return value;
+}
+function workMatches(card, result) {
+  const current = result?.card;
+  return current && current.revision === card.revision && current.parent_id === card.parent_id &&
+    current.title === card.title && column(current) === 'ideas';
+}
+function workPause(card, result) {
+  const scope = ancestry(card);
+  const [root] = scope;
+  return { root: isPaused(root), nested: isPaused(result.card) || scope.slice(1, -1).some(isPaused) };
+}
+function workAvailable(card, result) {
+  return workMatches(card, result) && result.attempt?.status !== 'running' && !workPause(card, result).nested;
+}
+function workResult(card, { attempt }) {
+  const heading = el('h3', '', 'Latest Astra run');
+  const result = el('section', 'work-result', heading);
+  if (!attempt) {
+    result.append(el('p', 'subtle', 'No work result yet.'));
+    return result;
+  }
+  result.append(el('p', '', ({ running: 'Astra run in progress.', finished: attempt.blocked ? 'Run finished · Blocked' : 'Run finished',
+    expired: 'Run expired. No result was saved.', interrupted: 'Run interrupted. No result was saved.' })[attempt.status]));
+  if (attempt.summary) result.append(el('p', 'prose', attempt.summary));
+  if (attempt.children.length) result.append(el('h3', '', 'Child Ideas created'), el('ul', 'acceptance', ...attempt.children.map(id => {
+    const child = cards.get(id);
+    return el('li', '', routeLink(child?.parent_id === card.id ? `${child.title} (#${id})` : `Idea #${id}`, card.id, id));
+  })));
+  return result;
+}
+function actionCurrent(action) {
+  const route = readRoute();
+  return cardAction === action && action.dialog.open && route.project === action.route.project &&
+    route.selectedId === action.route.selectedId && !route.outOfScope;
+}
+function actionIncludes(route, card, chatScope) {
+  if (chatScope === undefined) return routeIncludes(route, card);
+  return boardChatScope(route)?.id === chatScope && (card.id === chatScope || card.parent_id === chatScope);
+}
+function actionFresh(action) {
+  const card = cards.get(action.card.id);
+  return actionCurrent(action) && card && actionIncludes(action.route, card, action.chatScope) && card.revision === action.card.revision &&
+    card.title === action.card.title && column(card) === column(action.card) && (action.kind === 'move'
+      ? moveOptions(card).some(([, key]) => key === action.destination) : startableCard(card));
+}
+function requestMove(card, destination) {
+  openCardAction(card, 'move', destination);
+}
+function openCardAction(card, kind, destination, chatScope) {
+  const route = readRoute();
+  if (cardAction?.dialog.open || !actionIncludes(route, card, chatScope) || !ordinaryCard(card)) return;
+  const dialog = el('dialog', 'card-action-dialog');
+  dialog.setAttribute('aria-labelledby', 'card-action-title');
+  const action = { card, kind, destination, route, chatScope, dialog, trigger: document.activeElement, attribution: actor };
+  cardAction = action;
+  dialog.addEventListener('cancel', event => { if (action.writing) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    if (cardAction === action) cardAction = undefined;
+    dialog.remove();
+    if (document.activeElement !== document.body && document.activeElement !== dialog) return;
+    const tile = view.querySelector(`[data-card="${card.id}"]`);
+    (action.trigger?.isConnected && action.trigger !== document.body ? action.trigger :
+      (readRoute().selectedId === card.id ? view.querySelector('#detail-title') : tile) ?? view.querySelector('h1') ?? refresh).focus();
+  });
+  document.body.append(dialog);
+  renderCardAction(action);
+  dialog.showModal();
+  dialog.querySelector('h2').focus();
+  if (kind !== 'move') loadWork(action);
+}
+function renderCardAction(action) {
+  const { card, kind, dialog, destination, loading, writing, error, result, closedWrite } = action;
+  const moving = kind === 'move';
+  const reviewing = kind === 'work';
+  const title = el('h2', '', moving ? 'Move card' : reviewing ? 'Review Start Work' : 'Work result');
+  title.id = 'card-action-title';
+  title.tabIndex = -1;
+  const focusWasInside = dialog.contains(document.activeElement);
+
+  const close = button(closedWrite || kind === 'result' ? 'Close' : 'Cancel', () => dialog.close());
+  close.disabled = Boolean(writing);
+  const footer = el('div', 'editor-actions', close);
+  const state = live('p', 'action-state', loading ? 'Checking work status…' : writing ?
+    (moving ? 'Moving card…' : 'Astra is working…') : error ?? '');
+  state.classList.toggle('notice', Boolean(error));
+
+  const uncertain = uncertainWork.get(card.id) === card.revision;
+  const canWrite = !loading && !writing && !closedWrite && !error && !actionWrites.has(card.id) &&
+    (moving || (reviewing && result && !uncertain && workAvailable(card, result)));
+  const body = el(canWrite ? 'form' : 'div', 'editor-form action-body', state,
+    result && !moving && workResult(card, result));
+  if (canWrite) {
+    const isPaused = reviewing && workPause(card, result).root;
+    let allow;
+    if (moving) body.append(el('p', '', `${columnName(card)} → ${moveColumns.find(([, key]) => key === destination)?.[0]}`));
+    else {
+      const detail = result.card;
+      body.append(el('p', '', 'This sends the scoped card context to OpenAI for one Astra run. Astra may create up to 12 child Ideas. This does not launch repository workers or change the project’s pause setting.'),
+        el('p', 'subtle', 'Review the card before sending. Do not send passwords, API keys, or other secrets.'),
+        detail.description && el('p', 'prose', detail.description),
+        detail.acceptance_checks.length && el('ol', 'acceptance', ...detail.acceptance_checks.map(check => el('li', 'prose', check))));
+      if (isPaused) {
+        allow = el('input');
+        allow.type = 'checkbox';
+        body.append(el('label', 'action-override notice', allow, 'Allow this single Astra run while the project is paused. Keep the project paused.'));
+      }
+    }
+    const [input, label] = specActor('Actor', 'Name to record with this action (up to 128 UTF-8 bytes).', action.attribution);
+    const issue = live('p', 'chat-validation');
+    const submit = el('button', 'button primary', moving ? 'Confirm move' : 'Approve and Start Work');
+    submit.type = 'submit';
+    const update = () => {
+      issue.textContent = chatInputError(input.value, 128);
+      submit.disabled = !input.value.trim() || Boolean(issue.textContent) || (isPaused && !allow.checked);
+    };
+    input.addEventListener('input', () => { action.attribution = input.value; update(); });
+    allow?.addEventListener('change', update);
+    update();
+    footer.append(submit);
+    body.append(label, issue);
+    body.addEventListener('submit', event => {
+      event.preventDefault();
+      if (!submit.disabled) submitCardAction(action, input.value.trim(), Boolean(allow?.checked));
+    });
+  } else if (!moving && !loading && !writing) {
+    if (reviewing && uncertain) body.append(el('p', 'notice', 'The last start was not confirmed. Check work status; this browser will not resubmit that approval.'));
+    if (reviewing && !closedWrite && !error && result && workPause(card, result).nested) {
+      body.append(el('p', 'notice', 'This card or a nested board is paused. Start Work cannot override a nested pause.'));
+    }
+    footer.prepend(button('Recheck work status', () => loadWork(action)));
+  }
+  body.append(footer);
+
+  dialog.replaceChildren(el('header', 'editor-heading', el('p', 'eyebrow', `Card #${card.id} · Revision ${card.revision}`), title,
+    el('p', 'prose', card.title)), body);
+  if (focusWasInside) title.focus();
+}
+async function loadWork(action) {
+  if (!actionCurrent(action) || action.loading || action.writing) return;
+  action.loading = true;
+  action.error = '';
+  action.result = undefined;
+  renderCardAction(action);
+  try {
+    action.result = workResponse(await api(`/api/cards/${action.card.id}/work`), action.card.id);
+    if (action.kind === 'work' && !action.closedWrite && (!actionFresh(action) || !workMatches(action.card, action.result))) {
+      action.error = 'The card changed or is no longer in scope. Reload the board and open a new review.';
+    }
+  } catch (error) {
+    action.error = missingEndpoint(error) ? 'Work status is unavailable on this server.' : `Could not check work status. ${errorText(error)}`;
+  } finally {
+    action.loading = false;
+    if (actionCurrent(action)) renderCardAction(action);
+  }
+}
+async function submitCardAction(action, name, allowPaused) {
+  const { card, kind, destination } = action;
+  const moving = kind === 'move';
+  if (action.writing || action.closedWrite || actionWrites.has(card.id)) return;
+  if (!actionFresh(action) || (!moving && (!workAvailable(card, action.result) ||
+      uncertainWork.get(card.id) === card.revision || Boolean(workPause(card, action.result).root) !== allowPaused))) {
+    action.closedWrite = true;
+    action.error = 'The card changed or is no longer in scope. Reload the board and review again.';
+    if (actionCurrent(action)) renderCardAction(action);
+    return;
+  }
+  action.writing = action.closedWrite = true;
+  actionWrites.set(card.id, action);
+  if (!moving) action.result = undefined;
+  renderCardAction(action);
+  try {
+    const result = await api(`/api/cards/${card.id}/${moving ? 'move' : 'work'}`, 'POST', {
+      revision: card.revision, actor: name, ...(moving ? { column: destination } : { allow_paused: allowPaused }),
+    });
+    const response = workResponse(result, card.id);
+    if (moving && column(response.card) !== destination) throw new Error('Move result did not match the destination.');
+    if (!moving) {
+      if (response.attempt?.status !== 'finished' || !['ideas', 'blocked'].includes(column(response.card))) {
+        throw new Error('Work completion was not confirmed.');
+      }
+      action.result = response;
+    }
+    if (actionWrites.get(card.id) !== action) return;
+    rememberActor(name);
+    const refreshed = await refreshBoard(moving ? `Moved card #${card.id}.` : `Updated work status for card #${card.id}.`);
+    if (actionCurrent(action)) {
+      if (!refreshed) action.error = 'The action returned a result, but the board was not refreshed. Refresh the board to see the latest state.';
+      else if (moving) action.dialog.close();
+    }
+  } catch (error) {
+    if (actionWrites.get(card.id) !== action) return;
+    const stale = error.status === 409;
+    const rejected = [400, 401, 403, 404, 405, 422, 501].includes(error.status);
+    if (!moving && !stale && !rejected) uncertainWork.set(card.id, card.revision);
+    action.error = stale ? `${errorText(error)} The action was not retried. Review the refreshed board before trying again.` :
+      rejected ? `The server rejected the action. ${errorText(error)}` :
+        `The outcome is unknown. The request was not retried. ${moving ? 'Check the refreshed board.' : 'Recheck work status before taking another action.'}`;
+    await refreshBoard();
+  } finally {
+    if (actionWrites.get(card.id) === action) actionWrites.delete(card.id);
+    action.writing = false;
+    if (actionCurrent(action)) renderCardAction(action);
+  }
+}
+
 function tile(card, project, selectedId) {
   const open = routeLink(card.title, project, card.id, 'tile-title');
   open.dataset.card = card.id;
@@ -240,6 +541,9 @@ function tile(card, project, selectedId) {
     go.setAttribute('aria-label', `Open child board for ${card.title}`);
     tile.append(el('div', 'tile-footer', progress && el('span', 'tile-meta', progress), go));
   }
+  const actions = cardActions(card);
+  if (actions) tile.append(actions);
+  setupDrag(tile, card);
   return tile;
 }
 function kanban(scope, project, selectedId) {
@@ -257,13 +561,16 @@ function kanban(scope, project, selectedId) {
     const known = lanes.some(([, id]) => id === key);
     const title = el('h2', 'lane-title', lane.label, el('span', 'lane-count', String(lane.cards.length)));
     const body = lane.cards.length ? el('ul', 'tiles', ...lane.cards.map(card => tile(card, project, selectedId))) : el('p', 'lane-empty', 'No cards');
-    section.append(el('section', `lane ${known ? `lane-${key}` : ''}`, title, body));
+    const laneNode = el('section', `lane ${known ? `lane-${key}` : ''}`, title, body);
+    if (known) setupDrop(laneNode, key);
+    section.append(laneNode);
   }
   return section;
 }
 function render(focus = false) {
   if (!snapshot) return;
   const route = readRoute();
+  clearDrag();
   const { project: id, selectedId, selected } = route;
   const project = cards.get(id);
   const scope = id === 'all' ? [...roots, ...detached] : children.get(id) ?? [];
@@ -358,7 +665,8 @@ function boardChatAction(scope) {
   if (openBoardChat?.id === scope.id) {
     const previous = openBoardChat;
     openBoardChat = { ...scope, panel: previous.panel };
-    if (scope.label !== previous.label || scope.discussionOnly !== previous.discussionOnly) paintBoardChat(boardChats.get(scope.id));
+    const session = boardChats.get(scope.id);
+    if (scope.label !== previous.label || scope.discussionOnly !== previous.discussionOnly || scope.type !== previous.type || session?.workTarget) paintBoardChat(session);
   }
   return control;
 }
@@ -374,6 +682,16 @@ function chatResponse(value, id) {
       (value.created_id !== null && !validId(value.created_id))) throw new Error('Invalid conversation response');
   return value;
 }
+// Use only the ephemeral structured handoff, never assistant prose or a title lookup.
+function chatWorkCard(session) {
+  const target = session.workTarget;
+  const route = readRoute();
+  const scope = boardChatScope(route);
+  if (!target || !scope || scope.id !== session.id || scope.discussionOnly || !scope.id || scope.type !== session.workScope) return null;
+  const card = cards.get(target.target_id);
+  if (!startableCard(card) || card.revision !== target.revision || card.title !== target.title) return null;
+  return card.id === scope.id || card.parent_id === scope.id ? card : null;
+}
 const chatEncoder = new TextEncoder();
 function chatInputError(raw, maxBytes) {
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)) return 'Remove unsupported control characters.';
@@ -386,6 +704,8 @@ async function runBoardChat(session, action, payload) {
   if (action !== 'load' && (!data || session.error || payload.version !== data.version)) return;
   const path = `/api/chat/${id}`;
   session.pending = action;
+  const workScope = boardChatScope(readRoute())?.type;
+  session.workTarget = undefined;
   session.error = '';
   paintBoardChat(session, '.chat-status');
   try {
@@ -400,6 +720,12 @@ async function runBoardChat(session, action, payload) {
     }
     session.data = response;
     if (action === 'send') session.draft = '';
+    const target = response.work_target;
+    if (action === 'send' && !response.proposal && !response.created_id && validId(target?.target_id) &&
+        validId(target.revision) && typeof target.title === 'string') {
+      session.workTarget = target;
+      session.workScope = workScope;
+    }
   } catch (error) {
     if (action === 'load') {
       session.error = unauthorized(error) ? 'This session is not authorized to load the conversation.' :
@@ -416,7 +742,7 @@ async function runBoardChat(session, action, payload) {
   } finally {
     session.pending = undefined;
     paintBoardChat(session, session.error ? '.chat-refresh' : action === 'send' && session.data?.proposal ? '.chat-review-title' :
-      action === 'confirm' ? '.chat-result' : 'textarea');
+      action === 'confirm' ? '.chat-result' : session.workTarget ? '.chat-work-review' : 'textarea');
   }
 }
 function paintBoardChat(session, focusSelector) {
@@ -435,7 +761,7 @@ function paintBoardChat(session, focusSelector) {
   state.classList.toggle('notice', Boolean(error || (!pending && uncertain)));
   const context = id === 0 ? 'top-level workspace titles and IDs' :
     'this scope’s title, description, acceptance checks, column, and immediate child summaries';
-  const text = el('p', 'subtle', `Sending shares your message, the last 20 turns of this scoped conversation, and ${context} with OpenAI. Do not enter passwords, API keys, or other secrets. Chat does not pass credentials or execute commands. ${discussionOnly ? 'Spec-operation chats are discussion only.' : 'Only confirming a proposal creates an item.'}`);
+  const text = el('p', 'subtle', `Sending shares your message, the last 20 turns of this scoped conversation, and ${context} with OpenAI. Do not enter passwords, API keys, or other secrets. Chat does not pass credentials or execute commands. ${discussionOnly ? 'Spec-operation chats are discussion only.' : 'Chat never starts work; a suggestion requires a separate review and approval.'}`);
   panel.replaceChildren(el('div', 'detail-toolbar', heading, refreshChat), text, state);
   if (!data) {
     if (hadFocus && focusSelector) (panel.querySelector(focusSelector) ?? heading).focus();
@@ -455,6 +781,18 @@ function paintBoardChat(session, focusSelector) {
       if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && !cards.has(data.created_id)) refreshBoard();
     });
     panel.append(el('p', 'chat-receipt', 'Created: ', result));
+  }
+  if (session.workTarget) {
+    const target = chatWorkCard(session);
+    const review = button('Review Start Work', () => {
+      const current = chatWorkCard(session);
+      if (current) openCardAction(current, 'work', undefined, session.id);
+      else paintBoardChat(session, '.chat-work-review');
+    }, 'primary chat-work-review');
+    panel.append(el('div', 'chat-proposal', el('h3', '', 'Suggested Start Work'), target
+      ? el('p', 'prose', `#${target.id} · ${target.title} · Revision ${target.revision}`)
+      : el('p', 'notice', 'The suggested card is not current and in scope. Refresh the board and ask again.'),
+    target && !pending && !error && review));
   }
   const disabled = Boolean(pending || error);
   const textarea = el('textarea');
@@ -529,6 +867,8 @@ function inspector({ project, selectedId, selected: card }) {
     if (!readOnly && editable(card)) tools.append(button('Edit request', () => openEditor(card, false), 'primary'));
     const parent = cards.get(card.parent_id);
     if (parent && parent.id !== project) tools.append(routeLink('Open parent board', parent.id, card.id, 'button quiet'));
+    const actions = cardActions(card, true);
+    if (actions) tools.append(actions);
     const detail = fields(card);
     panel.append(el('div', 'detail-toolbar', info, tools));
     if (card.waiting?.reason) panel.append(el('p', 'notice prose', `Waiting: ${card.waiting.reason}`));
@@ -1241,6 +1581,11 @@ function boot() {
       delete specReviewDialog.dataset.busy;
       if (specReviewDialog.open) specReviewDialog.close();
       specReviewDialog.replaceChildren();
+    }
+    if (token !== previousToken || routeChanged || nextRoute.outOfScope) cardAction?.dialog.close();
+    if (token !== previousToken) {
+      actionWrites.clear();
+      uncertainWork.clear();
     }
     if (token !== previousToken || (editor.open && routeChanged)) {
       if (editor.open) editor.close();
