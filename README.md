@@ -28,15 +28,23 @@ Questions start a separate evidence thread. The current client retrieves linked 
 
 ### Open the board in a browser
 
-With a running development board, launch the browser client from this checkout:
+On a Mac with the [web LaunchAgent](docs/web-service.md) installed, bookmark **http://127.0.0.1:7451/**. Pair your browser once by comparing the code on the page with the macOS prompt. Only approve a matching request you just started. This is a local operator interface: a paired browser can use **every** project, not just the current one.
+
+For a temporary session instead, launch the browser client from this checkout:
 
 ```sh
 cargo run --locked --bin panda -- --home "$PWD/.pandaemon/host" web
 ```
 
-Open the printed local URL in a private browser window. **Keep the launch URL private**: it contains a session credential that grants access to board history and card editing. Don't share or log it. The listener is local to this machine; stop it with Control-C. This stops the web client, not the supervisor.
+Open the printed local URL in a private browser window. **Keep the launch URL private**: it contains a session credential that grants operator access, including history, editing, chat and proposal confirmation. Don't share or log it. The listener is local to this machine; stop it with Control-C. This stops the web client, not the supervisor.
 
 The browser uses the same cards as the CLI and Mac app. Use a current server for editing; rebuilding the CLI alone does not upgrade the running server. The browser does not start development or deploy code.
+
+### Start a project by talking to the board
+
+At **Top level**, try “Help me start a garden planner. What should we decide first?” Ask the agent to propose a project, review the title, then confirm to create a paused board. Open that board and ask for the first task. A confirmed task starts in **Ideas**, with its own conversation. Each new turn replaces the previous unconfirmed suggestion. Confirmation never starts a worker.
+
+Sending a message uses Pandaemon’s OpenAI subscription sign-in and can consume usage even on a paused board. The agent sees a bounded excerpt of that conversation plus project titles and IDs at Top level, or the selected card’s details and immediate child summaries elsewhere. It does not inspect repositories or run commands. Conversations are stored locally with the board and visible to other operators. Don’t put credentials in messages or cards.
 
 To prepare a board review from a pinned local Markdown spec, see [offline spec intake](docs/spec-intake.md). Generating the inputs does not write to the board.
 

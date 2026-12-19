@@ -212,6 +212,57 @@ fn web_real_board_and_history_match_cli_with_revision_safe_mutations() {
 }
 
 #[test]
+fn web_chat_scope_and_review_round_trip_without_provider() {
+    use pandaemon::{local, protocol::Request};
+    let h = Harness::new(350);
+    h.confirmed(&h.server, "web-chat-fixture");
+    let web = Web::launch(&h);
+    let workspace = "/api/chat/0";
+    let confirm = "/api/chat/0/confirm";
+    web.req("GET", workspace, &web.host(), "").error(401);
+    web.get("/api/chat/00").error(404);
+    web.get("/api/chat/-1").error(404);
+    web.get(confirm).error(405);
+    let first = web.get(workspace).json(200);
+    assert_eq!(first["scope"], 0);
+    assert_eq!(first["version"], 0);
+    assert_eq!(first["messages"], json!([]));
+    for malformed in [
+        json!({"version":0,"message":" "}),
+        json!({"version":0,"message":"x","scope":1}),
+        json!({"version":0,"message":"x","op":"append"}),
+    ] {
+        web.write("POST", workspace, &malformed.to_string())
+            .error(400);
+    }
+    // Seed a provider result on the local single writer, not via HTTP.
+    let stored = local::board(h.home(), Request::Agent(json!({
+        "op":"board-chat-v1", "scope":0, "action":"append", "version":0,
+        "user":"Start a project", "assistant":"Please review this suggestion.",
+        "proposal":{"kind":"project", "title":"Synthetic garden", "description":"", "acceptance_checks":[]}
+    }))).unwrap();
+    assert_eq!(web.get(workspace).json(200), stored);
+    assert_eq!(web.get("/api/chat/1").json(200)["messages"], json!([]));
+    web.write("POST", workspace, r#"{"version":0,"message":"stale"}"#)
+        .error(409);
+    web.write(
+        "POST",
+        confirm,
+        r#"{"version":1,"actor":"Fixture","title":"different"}"#,
+    )
+    .error(400);
+    let approved = web
+        .write("POST", confirm, r#"{"version":1,"actor":"Fixture"}"#)
+        .json(200);
+    assert_eq!(approved["created_id"], 2);
+    assert_eq!(web.get(workspace).json(200), approved);
+    let board = web.get("/api/board").json(200);
+    assert_eq!(board["cards"][1]["title"], "Synthetic garden");
+    assert_eq!(board["cards"][1]["paused"], true);
+    assert_eq!(board["cards"][1]["parent_id"], Value::Null);
+}
+
+#[test]
 fn web_bearer_is_listener_scoped_and_history_is_not_public() {
     let h = Harness::new(350);
     h.confirmed(&h.server, "web-session-fixture");

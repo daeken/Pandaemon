@@ -5,7 +5,7 @@ use panda_board::{
     PartialEdit, Pause,
 };
 use panda_transcript::{EventInput, Operation, OperationPhase, Transcript};
-use pandaemon::protocol::{PROJECT_CREATE_OP, Reply, Request, VERSION};
+use pandaemon::protocol::{BOARD_CHAT_OP, PROJECT_CREATE_OP, Reply, Request, VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "panda_server/board_chat_rpc.rs"]
+mod board_chat_rpc;
 #[path = "panda_server/spec_rpc.rs"]
 mod spec_rpc;
 #[path = "panda_spec_wire/mod.rs"]
@@ -701,6 +703,13 @@ impl Server {
                 Ok(Reply::Card(pandaemon::runtime::bootstrap(&mut self.board)?))
             }
             Request::Agent(payload) => {
+                if payload["op"] == BOARD_CHAT_OP {
+                    return Ok(Reply::Card(board_chat_rpc::run(
+                        &mut self.board,
+                        self.admitted && !self.rehearse,
+                        payload,
+                    )));
+                }
                 if let Some(reply) =
                     spec_rpc::dispatch(&mut self.board, self.admitted && !self.rehearse, &payload)
                 {

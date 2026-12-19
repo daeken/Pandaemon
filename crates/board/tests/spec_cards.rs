@@ -12,6 +12,37 @@ use panda_board::{
 use std::collections::BTreeMap;
 
 #[test]
+fn board_chat_cannot_create_children_of_spec_operations() -> anyhow::Result<()> {
+    use panda_board::board_chat::{ChatError, Proposal, ProposalKind};
+
+    let mut board = Board::open(":memory:")?;
+    let project = board.create_project("Project", &actor())?;
+    let spec = snapshot(
+        "source",
+        "digest",
+        vec![node("req", "Requirement", NodeKind::Leaf, None)],
+    );
+    let operation = prepare(&mut board, &project, &spec, true).card;
+    let draft = Proposal {
+        kind: ProposalKind::Idea,
+        title: "Not allowed here".into(),
+        description: String::new(),
+        acceptance_checks: Vec::new(),
+    };
+    assert_eq!(board.read_board_chat(operation.id)?.version, 0);
+    assert_eq!(
+        board
+            .append_board_chat(operation.id, 0, "Ask", "Draft", Some(&draft))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&ChatError::ForbiddenParent)
+    );
+    assert_eq!(board.read_board_chat(operation.id)?.version, 0);
+    assert_eq!(board.cards()?, vec![project, operation]);
+    Ok(())
+}
+
+#[test]
 fn small_summary_and_typed_errors_do_not_require_deserializing_proposals() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite");

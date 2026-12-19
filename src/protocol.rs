@@ -7,6 +7,7 @@ pub const VERSION: u32 = 1;
 // Versioned operator operation in the existing Agent envelope; older
 // supervisors can forward it without a change to the transport protocol.
 pub const PROJECT_CREATE_OP: &str = "project-create-v1";
+pub const BOARD_CHAT_OP: &str = "board-chat-v1";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {

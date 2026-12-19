@@ -11,6 +11,7 @@ pub fn digest(path: &Path) -> Result<String> {
 }
 
 pub mod auth;
+pub mod board_chat;
 mod child;
 pub mod hosted;
 pub mod local;

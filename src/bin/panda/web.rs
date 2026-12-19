@@ -1,5 +1,6 @@
 //! Private, one-request-per-connection HTTP/1.1 subset for the embedded board UI.
 use super::spec_wire::{APPROVE, MAX_INPUT_BYTES, PREPARE, READ, SUPPLIED, exact_token};
+use super::web_auth::{self, Hosted};
 use anyhow::{Context, Result, anyhow};
 use panda_board::{
     spec_cards::SpecOperationKind,
@@ -38,8 +39,32 @@ struct Server {
     home: PathBuf,
     authority: String,
     origin: String,
-    bearer: String,
+    auth: Auth,
     clients: AtomicUsize,
+}
+
+enum Auth {
+    Ephemeral(String),
+    Hosted(Hosted),
+}
+
+pub(super) fn serve_hosted(home: &Path) -> Result<()> {
+    anyhow::ensure!(
+        cfg!(target_os = "macos"),
+        "hosted web requires a macOS GUI session"
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, web_auth::PORT))
+        .context("bind hosted web listener at 127.0.0.1:7451")?;
+    let authority = listener.local_addr()?.to_string();
+    let server = Arc::new(Server {
+        home: home.to_owned(),
+        origin: format!("http://{authority}"),
+        authority,
+        auth: Auth::Hosted(Hosted::open(home)?),
+        clients: AtomicUsize::new(0),
+    });
+    // Fixed bookmarkable endpoint; never print a credential or open a browser.
+    accept(listener, server)
 }
 
 pub(super) fn serve(home: &Path) -> Result<()> {
@@ -62,9 +87,13 @@ pub(super) fn serve(home: &Path) -> Result<()> {
         home: home.to_owned(),
         authority,
         origin,
-        bearer: format!("Bearer {token}"),
+        auth: Auth::Ephemeral(format!("Bearer {token}")),
         clients: AtomicUsize::new(0),
     });
+    accept(listener, server)
+}
+
+fn accept(listener: TcpListener, server: Arc<Server>) -> Result<()> {
     loop {
         let (mut stream, peer) = match listener.accept() {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -329,6 +358,10 @@ enum Route {
     Script,
     Style,
     Board,
+    Chat(i64),
+    SendChat(i64),
+    ConfirmChat(i64),
+    HostedAuth(&'static str),
     History(i64),
     Add,
     Patch(i64),
@@ -349,6 +382,18 @@ impl Route {
             _ => {
                 if let Some(id) = path.strip_prefix("/api/history/").and_then(card_id) {
                     Self::History(id)
+                } else if let Some(path) = path.strip_prefix("/api/chat/") {
+                    let base = path.strip_suffix("/confirm").unwrap_or(path);
+                    let scope = if base == "0" {
+                        0
+                    } else {
+                        card_id(base).ok_or(Failure(404, "unknown scope"))?
+                    };
+                    if base == path {
+                        Self::Chat(scope)
+                    } else {
+                        Self::ConfirmChat(scope)
+                    }
                 } else if let Some(id) = path.strip_prefix("/api/cards/").and_then(card_id) {
                     Self::Patch(id)
                 } else if let Some(path) = path.strip_prefix("/api/spec-operations/") {
@@ -368,6 +413,7 @@ impl Route {
     fn method(self) -> &'static str {
         match self {
             Self::Add | Self::SpecPrepare | Self::SpecApprove(_) => "POST",
+            Self::HostedAuth(_) | Self::SendChat(_) | Self::ConfirmChat(_) => "POST",
             Self::Patch(_) => "PATCH",
             _ => "GET",
         }
@@ -381,31 +427,64 @@ fn card_id(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
+impl Server {
+    fn route(&self, head: &Head<'_>) -> Http<Route> {
+        if head.get("host") != Some(self.authority.as_str()) {
+            return Err(Failure(403, "invalid Host"));
+        }
+        if head.get("origin").is_some_and(|o| o != self.origin) {
+            return Err(Failure(403, "invalid Origin"));
+        }
+        if matches!(self.auth, Auth::Hosted(_)) {
+            // Only these two exact auth paths may bypass the bearer gate; they never
+            // reach the board and still require the exact Origin, POST and JSON.
+            let path = match head.path {
+                web_auth::START => Some(web_auth::START),
+                web_auth::FINISH => Some(web_auth::FINISH),
+                _ => None,
+            };
+            if let Some(path) = path {
+                if head.get("origin").is_none() {
+                    return Err(Failure(403, "Origin required for authentication"));
+                }
+                return Ok(Route::HostedAuth(path));
+            }
+        }
+        if head.path == "/api" || head.path.starts_with("/api/") {
+            let bearer = head.get("authorization").unwrap_or_default();
+            let authorized = match &self.auth {
+                Auth::Ephemeral(expected) => {
+                    bool::from(bearer.as_bytes().ct_eq(expected.as_bytes()))
+                }
+                Auth::Hosted(auth) => auth.authorized(bearer),
+            };
+            if !authorized {
+                return Err(Failure(401, "invalid or missing bearer token"));
+            }
+        }
+        Route::parse(head.path)
+    }
+}
+
 impl Client {
     fn serve(&self, stream: &mut TcpStream) -> Http<Response> {
         let deadline = Instant::now() + READ_TIME;
         let (mut bytes, end) = read_head(stream, deadline)?;
         let head = Head::parse(&bytes[..end])?;
-        if head.get("host") != Some(self.0.authority.as_str()) {
-            return Err(Failure(403, "invalid Host"));
-        }
         let origin = head.get("origin");
-        if origin.is_some_and(|o| o != self.0.origin) {
-            return Err(Failure(403, "invalid Origin"));
-        }
-        if head.path == "/api" || head.path.starts_with("/api/") {
-            let bearer = head.get("authorization").unwrap_or_default();
-            if !bool::from(bearer.as_bytes().ct_eq(self.0.bearer.as_bytes())) {
-                return Err(Failure(401, "invalid or missing bearer token"));
-            }
-        }
-        let route = Route::parse(head.path)?;
+        let route = match (self.0.route(&head)?, head.method) {
+            (Route::Chat(scope), "POST") => Route::SendChat(scope),
+            (route, _) => route,
+        };
         if head.method != route.method() {
             let mut response = Response::error(Failure(405, "method not allowed"));
             response.allow = Some(route.method());
             return Ok(response);
         }
         let length = head.length()?;
+        if matches!(route, Route::HostedAuth(_)) && length.is_some_and(|n| n > 1024) {
+            return Err(Failure(413, "authentication body too large"));
+        }
         if route.method() == "GET" {
             if length.unwrap_or(0) != 0 || bytes.len() != end {
                 return Err(BAD);
@@ -436,6 +515,16 @@ impl Client {
 
     fn get(&self, route: Route) -> Http<Response> {
         Ok(match route {
+            Route::Index if matches!(self.0.auth, Auth::Hosted(_)) => Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                allow: None,
+                body: std::str::from_utf8(INDEX)
+                    .expect("embedded UTF-8 HTML")
+                    .replacen("<html ", "<html data-panda-hosted ", 1)
+                    .into_bytes()
+                    .into(),
+            },
             Route::Index => Response::asset(INDEX, "text/html; charset=utf-8"),
             Route::Script => Response::asset(SCRIPT, "text/javascript; charset=utf-8"),
             Route::Style => Response::asset(STYLE, "text/css; charset=utf-8"),
@@ -443,6 +532,7 @@ impl Client {
                 200,
                 local::board(&self.0.home, Request::Board).map_err(|e| board_error(e, None))?,
             ),
+            Route::Chat(scope) => Response::json(200, self.chat_read(scope)?),
             Route::History(id) => Response::json(
                 200,
                 local::board(&self.0.home, Request::History { id })
@@ -456,9 +546,31 @@ impl Client {
     }
 
     fn write(&self, route: Route, body: &[u8]) -> Http<Response> {
+        if let Route::HostedAuth(path) = route {
+            let Auth::Hosted(auth) = &self.0.auth else {
+                unreachable!()
+            };
+            return auth
+                .handle(path, body)
+                .map(|value| Response::json(200, value))
+                .map_err(|web_auth::AuthError(status, message)| Failure(status, message));
+        }
         // Construct only allowlisted payloads; never forward caller-controlled
         // operation names, pause/column edits, or session credentials.
         let (code, id, payload) = match route {
+            Route::SendChat(scope) => return self.chat_send(scope, decode(body)?),
+            Route::ConfirmChat(scope) => {
+                let confirm: ChatConfirmation = decode(body)?;
+                validate(None, &confirm.actor)?;
+                if confirm.actor.len() > 128 {
+                    return Err(Failure(400, "Chat author must be at most 128 bytes."));
+                }
+                let reply = self.chat(
+                    scope,
+                    json!({"action":"confirm", "version":confirm.version, "actor":confirm.actor}),
+                )?;
+                return Ok(Response::json(200, reply));
+            }
             Route::Add => {
                 let data: Add = decode(body)?;
                 if data.parent <= 0 {
@@ -571,6 +683,99 @@ impl Client {
 
 // The existing CLI transport exposes errors as strings. Map only known board
 // errors; do not expose diagnostics, local paths, or possibly sensitive data.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatTurn {
+    version: u64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatConfirmation {
+    version: u64,
+    actor: String,
+}
+
+const CHAT_UNAVAILABLE: Failure = Failure(
+    503,
+    "Conversation unavailable. Refresh before retrying; the last change may already be saved.",
+);
+const CHAT_STALE: Failure = Failure(
+    409,
+    "Conversation changed. Reopen the thread and review the latest reply.",
+);
+
+impl Client {
+    fn chat(&self, scope: i64, mut payload: Value) -> Http<Value> {
+        payload["op"] = json!("board-chat-v1");
+        payload["scope"] = json!(scope);
+        let reply =
+            local::board(&self.0.home, Request::Agent(payload)).map_err(|_| CHAT_UNAVAILABLE)?;
+        if reply["ok"] == false {
+            return Err(match reply["error"]["code"].as_str() {
+                Some("stale_version" | "no_proposal") => CHAT_STALE,
+                Some("duplicate_project") => {
+                    Failure(409, "That project already exists. Choose another name.")
+                }
+                Some("scope_not_found") => Failure(404, "Board or card not found."),
+                Some("forbidden") => Failure(403, "This card cannot accept that proposal."),
+                Some("invalid_input") => {
+                    Failure(400, "Check the message, proposal and author details.")
+                }
+                _ => CHAT_UNAVAILABLE,
+            });
+        }
+        if reply["scope"] != scope || !reply["version"].is_u64() || !reply["messages"].is_array() {
+            return Err(CHAT_UNAVAILABLE);
+        }
+        Ok(reply)
+    }
+
+    fn chat_read(&self, scope: i64) -> Http<Value> {
+        self.chat(scope, json!({"action":"read"}))
+    }
+
+    fn chat_send(&self, scope: i64, turn: ChatTurn) -> Http<Response> {
+        if turn.message.trim().is_empty()
+            || turn.message.len() > 8192
+            || turn
+                .message
+                .bytes()
+                .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\r' | b'\n'))
+        {
+            return Err(Failure(
+                400,
+                "Message must be nonblank and at most 8192 bytes.",
+            ));
+        }
+        // Keep provider calls off the single writer. Bound concurrent subscription use
+        // and leave web capacity for reads even when a model takes a long time.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TURN.try_lock().map_err(|_| {
+            Failure(
+                409,
+                "Another agent is replying. Wait for that turn to finish.",
+            )
+        })?;
+        let history = self.chat_read(scope)?;
+        if history["version"] != turn.version {
+            return Err(CHAT_STALE);
+        }
+        let board = local::board(&self.0.home, Request::Board).map_err(|_| CHAT_UNAVAILABLE)?;
+        let (assistant, proposal) =
+            pandaemon::board_chat::answer(&self.0.home, scope, &board, &history, &turn.message)
+                .map_err(|_| {
+                    Failure(
+                        503,
+                        "No reply saved. Check OpenAI sign-in in Pandaemon Settings and try again.",
+                    )
+                })?;
+        let reply = self.chat(scope, json!({"action":"append", "version":turn.version, "user":turn.message, "assistant":assistant, "proposal":proposal}))?;
+        Ok(Response::json(200, reply))
+    }
+}
+
 fn board_error(error: anyhow::Error, id: Option<i64>) -> Failure {
     let cause = error.root_cause().to_string();
     if cause == "revision conflict" {
@@ -686,4 +891,79 @@ fn content(description: Option<String>, checks: Option<Vec<String>>) -> Http<Map
         }
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_requires_exact_boundary_and_bearer_except_static_and_pairing() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut server = Server {
+            home: home.path().to_owned(),
+            authority: "127.0.0.1:7451".into(),
+            origin: "http://127.0.0.1:7451".into(),
+            auth: Auth::Hosted(Hosted::open(home.path())?),
+            clients: AtomicUsize::new(0),
+        };
+        fn route(server: &Server, req: &str) -> std::result::Result<Route, u16> {
+            server
+                .route(&Head::parse(req.as_bytes()).map_err(|e| e.0)?)
+                .map_err(|e| e.0)
+        }
+        assert!(matches!(
+            route(&server, "GET / HTTP/1.1\r\nHost: 127.0.0.1:7451\r\n\r\n"),
+            Ok(Route::Index)
+        ));
+        for path in [
+            "/api/board",
+            "/api/history/1",
+            "/api/cards",
+            "/api/spec-operations",
+            "/api/auth/other",
+        ] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: http://127.0.0.1:7451\r\nCookie: token=fake\r\n\r\n"
+            );
+            assert!(matches!(route(&server, &req), Err(401)));
+        }
+        for origin in [
+            "http://localhost:7451",
+            "http://127.0.0.1:7450",
+            "http://127.0.0.1:7451/",
+            "null",
+        ] {
+            let req = format!(
+                "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: {origin}\r\n\r\n"
+            );
+            assert!(matches!(route(&server, &req), Err(403)));
+        }
+        assert!(matches!(
+            route(
+                &server,
+                "POST /api/auth/finish HTTP/1.1\r\nHost: 127.0.0.1:7451\r\n\r\n"
+            ),
+            Err(403)
+        ));
+        assert!(matches!(
+            route(
+                &server,
+                "POST /api/auth/start HTTP/1.1\r\nHost: localhost:7451\r\nOrigin: http://127.0.0.1:7451\r\n\r\n"
+            ),
+            Err(403)
+        ));
+        let start = "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: http://127.0.0.1:7451\r\n\r\n";
+        assert_eq!(route(&server, start).unwrap().method(), "POST");
+        server.auth = Auth::Ephemeral("Bearer original".into());
+        assert!(matches!(route(&server, start), Err(401)));
+        assert!(matches!(
+            route(
+                &server,
+                "GET /api/board HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nAuthorization: Bearer original\r\n\r\n"
+            ),
+            Ok(Route::Board)
+        ));
+        Ok(())
+    }
 }

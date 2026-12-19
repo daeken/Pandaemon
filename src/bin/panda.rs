@@ -9,6 +9,8 @@ mod spec_cli;
 mod spec_wire;
 #[path = "panda/web.rs"]
 mod web;
+#[path = "panda/web_auth.rs"]
+mod web_auth;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -91,7 +93,17 @@ enum Action {
     #[command(subcommand)]
     Project(ProjectAction),
     /// Serve a private, loopback-only board and card editor until stopped.
-    Web,
+    Web {
+        /// Serve the stable macOS LaunchAgent endpoint at http://127.0.0.1:7451/.
+        #[arg(long, conflicts_with_all = ["list_devices", "revoke_device"])]
+        hosted: bool,
+        /// List remembered browser device IDs for this home, without starting a listener.
+        #[arg(long, conflicts_with = "revoke_device")]
+        list_devices: bool,
+        /// Revoke a remembered browser device and its sessions, without starting a listener.
+        #[arg(long, value_name = "DEVICE_ID")]
+        revoke_device: Option<String>,
+    },
     /// Plan a new reviewed feature. Reuse its ID to retrieve the same cards.
     Feature {
         #[arg(long)]
@@ -627,7 +639,21 @@ fn main() -> Result<()> {
             &home,
             json!({"op": pandaemon::protocol::PROJECT_CREATE_OP, "title": title, "actor": actor}),
         )?,
-        Action::Web => return web::serve(&home),
+        Action::Web {
+            hosted,
+            list_devices,
+            revoke_device,
+        } => {
+            if let Some(id) = revoke_device {
+                web_auth::revoke_device(&home, &id)?
+            } else if list_devices {
+                web_auth::list_devices(&home)?
+            } else if hosted {
+                return web::serve_hosted(&home);
+            } else {
+                return web::serve(&home);
+            }
+        }
         Action::Feature {
             id,
             title,

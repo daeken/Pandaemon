@@ -3,13 +3,17 @@
 // Consume the launch credential before building links or issuing requests.
 const tokenKey = 'pandaemon.web.token';
 const actorKey = 'pandaemon.web.actor';
+const hosted = document.documentElement.hasAttribute('data-panda-hosted');
+const hostedTokenKey = 'pandaemon.web.hosted.token';
+let hostedRenewal;
 let token;
 function consumeCredential() {
   const params = new URLSearchParams(location.hash.slice(1));
   if (!params.has('token')) return;
-  token = params.get('token');
+  if (!hosted) token = params.get('token');
   params.delete('token');
   history.replaceState(null, '', location.pathname + location.search + (params.size ? `#${params}` : ''));
+  if (hosted) return; // Hosted never accepts a URL credential.
   try {
     if (sessionStorage.getItem(tokenKey) !== token) sessionStorage.removeItem(actorKey);
     sessionStorage.setItem(tokenKey, token);
@@ -17,7 +21,7 @@ function consumeCredential() {
 }
 consumeCredential();
 if (token === undefined) {
-  try { token = sessionStorage.getItem(tokenKey); } catch { /* Storage is optional. */ }
+  try { token = sessionStorage.getItem(hosted ? hostedTokenKey : tokenKey); } catch { /* Storage is optional. */ }
 }
 
 const lanes = [
@@ -70,13 +74,30 @@ class ApiError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 async function api(path, method = 'GET', payload) {
+  if (hosted && !token) await recoverHosted();
+  const used = token;
+  let response = await webFetch(path, method, payload, used);
+  if (hosted && response.status === 401) {
+    if (token === used) setHostedToken(null);
+    if (!token) await recoverHosted();
+    // Never retry POST/PATCH (including chat). An interrupted request may have committed.
+    if (method !== 'GET') throw new Error('Browser session renewed. Check the current state before submitting again.');
+    response = await webFetch(path, method, payload, token);
+  }
+  return readResponse(response);
+}
+
+function webFetch(path, method, payload, credential) {
   const headers = { Accept: 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (credential) headers.Authorization = `Bearer ${credential}`;
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
-  const response = await fetch(path, {
+  return fetch(path, {
     method, headers, body: payload === undefined ? undefined : JSON.stringify(payload),
-    credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    credentials: hosted ? 'omit' : 'same-origin', cache: 'no-store', redirect: 'error',
   });
+}
+
+async function readResponse(response) {
   const value = await response.json().catch(() => null);
   if (!response.ok) {
     throw new ApiError(typeof value?.error === 'string' ? value.error : `Request failed (HTTP ${response.status}).`, response.status);
@@ -87,7 +108,7 @@ async function api(path, method = 'GET', payload) {
 const unauthorized = error => error.status === 401;
 const missingEndpoint = error => [404, 405, 501].includes(error.status);
 const errorText = error => unauthorized(error)
-  ? 'This session is not authorized. Reopen the browser launch link to connect.' : error.message;
+  ? (hosted ? 'Browser session is not authorized. Reload to reconnect.' : 'This session is not authorized. Reopen the browser launch link to connect.') : error.message;
 
 const drafts = new Map();
 let actor = '';
@@ -251,6 +272,9 @@ function render(focus = false) {
   const heading = el('h1', '', project?.title ?? (id === 'all' || id == null ? 'Top level' : `Project #${id}`));
   heading.tabIndex = -1;
   const toolbar = el('div', 'board-tools');
+  const chat = boardChatScope(route);
+  if (openBoardChat?.id !== chat?.id) closeBoardChat();
+  if (chat) toolbar.append(boardChatAction(chat));
   if (project) {
     toolbar.append(routeLink('Project details', id, id, 'button quiet'));
     if (!readOnly && !project.spec_operation) toolbar.append(button('New request', () => openEditor(project, true), 'primary'));
@@ -264,6 +288,7 @@ function render(focus = false) {
   if (omitted > 0) content.append(el('p', 'notice', `Partial board: ${omitted} ${omitted === 1 ? 'card was' : 'cards were'} omitted by the server. Counts in the columns include only visible cards.`));
   if (readOnly) content.append(el('p', 'notice read-only-notice', 'This server does not support browser authoring. You can still browse the board and inspect available history.'));
   view.replaceChildren(header, content);
+  if (openBoardChat) content.append(openBoardChat.panel);
   if (route.outOfScope) content.append(el('p', 'notice', 'This card is not on the selected board in the current snapshot. Open its own board to see its details.'));
   let detailHeading;
   if (selectedId != null) {
@@ -285,6 +310,202 @@ function render(focus = false) {
     (detailHeading ?? returnTile ?? heading).focus();
   }
   lastRoute = route;
+}
+
+const boardChats = new Map();
+let openBoardChat;
+
+function boardChatScope(route) {
+  if (route.outOfScope || (route.selectedId != null && !route.selected)) return null;
+  const card = route.selected ?? cards.get(route.project);
+  if (card) {
+    const type = route.selected ? 'card' : 'board';
+    return { id: card.id, type, label: `${route.selected ? 'Card' : 'Board'}: ${card.title} (#${card.id})`, discussionOnly: Boolean(card.spec_operation) };
+  }
+  return route.project === 'all' || route.project == null ? { id: 0, label: 'Top level' } : null;
+}
+function closeBoardChat() {
+  openBoardChat?.panel.remove();
+  openBoardChat = undefined;
+}
+function resetBoardChat() {
+  closeBoardChat();
+  boardChats.clear();
+}
+function boardChatAction(scope) {
+  const label = scope.id === 0 ? 'Chat with top-level agent' : `Chat with ${scope.type} agent`;
+  const control = button(label, () => {
+    if (boardChatScope(readRoute())?.id !== scope.id) return;
+    if (openBoardChat?.id === scope.id) {
+      closeBoardChat();
+      control.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const session = boardChats.get(scope.id) ?? { id: scope.id, draft: '', attribution: actor };
+    boardChats.set(scope.id, session);
+    const panel = el('section', 'board-chat');
+    panel.id = 'board-chat';
+    panel.setAttribute('aria-labelledby', 'board-chat-title');
+    openBoardChat = { ...scope, panel };
+    control.setAttribute('aria-expanded', 'true');
+    view.querySelector('.board-body').prepend(panel);
+    if (!session.pending && !session.data && !session.error) runBoardChat(session, 'load');
+    else paintBoardChat(session);
+    panel.querySelector('h2').focus();
+  });
+  control.setAttribute('aria-expanded', String(openBoardChat?.id === scope.id));
+  control.setAttribute('aria-controls', 'board-chat');
+  if (openBoardChat?.id === scope.id) {
+    const previous = openBoardChat;
+    openBoardChat = { ...scope, panel: previous.panel };
+    if (scope.label !== previous.label || scope.discussionOnly !== previous.discussionOnly) paintBoardChat(boardChats.get(scope.id));
+  }
+  return control;
+}
+function chatResponse(value, id) {
+  const kind = id === 0 ? 'project' : 'idea';
+  const proposal = value?.proposal;
+  if (value?.scope !== id || !Number.isSafeInteger(value.version) || value.version < 0 ||
+      !Array.isArray(value.messages) || value.messages.some(message =>
+        !['user', 'assistant'].includes(message?.role) || typeof message.text !== 'string') ||
+      (proposal !== null && (proposal?.kind !== kind || typeof proposal.title !== 'string' ||
+        typeof proposal.description !== 'string' || !Array.isArray(proposal.acceptance_checks) ||
+        proposal.acceptance_checks.some(check => typeof check !== 'string'))) ||
+      (value.created_id !== null && !validId(value.created_id))) throw new Error('Invalid conversation response');
+  return value;
+}
+const chatEncoder = new TextEncoder();
+function chatInputError(raw, maxBytes) {
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)) return 'Remove unsupported control characters.';
+  if (chatEncoder.encode(raw).length > maxBytes) return `This exceeds the ${maxBytes}-byte limit.`;
+  return '';
+}
+async function runBoardChat(session, action, payload) {
+  const { id, data } = session;
+  if (session.pending || boardChats.get(id) !== session || boardChatScope(readRoute())?.id !== id) return;
+  if (action !== 'load' && (!data || session.error || payload.version !== data.version)) return;
+  const path = `/api/chat/${id}`;
+  session.pending = action;
+  session.error = '';
+  paintBoardChat(session, '.chat-status');
+  try {
+    const response = chatResponse(await (action === 'load' ? api(path) :
+      api(action === 'confirm' ? `${path}/confirm` : path, 'POST', payload)), id);
+    if (response.version < (data?.version ?? 0) || (action !== 'load' && response.version === data.version) ||
+        (action === 'confirm' && (!response.created_id || response.proposal))) throw new Error('Stale or incomplete conversation response');
+    if (session.uncertain && response.version > session.uncertain.version) {
+      const draft = session.draft.trim();
+      if (session.uncertain.messages.has(draft) && response.messages.findLast(message => message.role === 'user')?.text === draft) session.draft = '';
+      session.uncertain = undefined;
+    }
+    session.data = response;
+    if (action === 'send') session.draft = '';
+  } catch (error) {
+    if (action === 'load') {
+      session.error = unauthorized(error) ? 'This session is not authorized to load the conversation.' :
+        'Could not load the conversation. Refresh it before sending or confirming.';
+    } else if (error.status === 409) {
+      session.error = 'The conversation changed. Refresh it and review the latest state before taking another action.';
+    } else if ([400, 401, 403, 404, 405, 413, 422].includes(error.status)) {
+      session.error = `The server rejected this action (HTTP ${error.status}). Refresh the conversation before taking another action.`;
+    } else {
+      session.uncertain ??= { version: data.version, messages: new Set() };
+      if (action === 'send') session.uncertain.messages.add(payload.message);
+      session.error = 'The outcome is unknown. This request was not retried. Refresh the conversation to check what was saved.';
+    }
+  } finally {
+    session.pending = undefined;
+    paintBoardChat(session, session.error ? '.chat-refresh' : action === 'send' && session.data?.proposal ? '.chat-review-title' :
+      action === 'confirm' ? '.chat-result' : 'textarea');
+  }
+}
+function paintBoardChat(session, focusSelector) {
+  const { id, data, pending, error, uncertain } = session;
+  if (openBoardChat?.id !== id || boardChats.get(id) !== session || boardChatScope(readRoute())?.id !== id) return;
+  const { panel, label, discussionOnly } = openBoardChat;
+  const hadFocus = panel.contains(document.activeElement);
+  const heading = el('h2', '', `Agent chat · ${label}`);
+  heading.id = 'board-chat-title';
+  heading.tabIndex = -1;
+  const refreshChat = button('Refresh conversation', () => runBoardChat(session, 'load'), 'quiet chat-refresh');
+  refreshChat.disabled = Boolean(pending);
+  const state = live('p', 'chat-status', pending ? ({ load: 'Loading conversation…', send: 'Sending message…', confirm: 'Confirming proposal…' })[pending] :
+    error || (uncertain ? 'The previous write is still unverified. The same action cannot be repeated at this version.' : ''));
+  state.tabIndex = -1;
+  state.classList.toggle('notice', Boolean(error || (!pending && uncertain)));
+  const context = id === 0 ? 'top-level workspace titles and IDs' :
+    'this scope’s title, description, acceptance checks, column, and immediate child summaries';
+  const text = el('p', 'subtle', `Sending shares your message, the last 20 turns of this scoped conversation, and ${context} with OpenAI. Do not enter passwords, API keys, or other secrets. Chat does not pass credentials or execute commands. ${discussionOnly ? 'Spec-operation chats are discussion only.' : 'Only confirming a proposal creates an item.'}`);
+  panel.replaceChildren(el('div', 'detail-toolbar', heading, refreshChat), text, state);
+  if (!data) {
+    if (hadFocus && focusSelector) (panel.querySelector(focusSelector) ?? heading).focus();
+    return;
+  }
+  if (data.messages.length) {
+    const history = el('ol', 'chat-transcript', ...data.messages.map(message => el('li', '',
+      el('strong', '', message.role === 'user' ? 'You' : 'Agent'), el('p', 'prose', message.text))));
+    history.setAttribute('aria-label', 'Conversation messages');
+    panel.append(history);
+    history.scrollTop = history.scrollHeight;
+  } else panel.append(el('p', 'subtle', 'No messages yet.'));
+  if (data.created_id !== null) {
+    const result = routeLink(id === 0 ? `Open paused project #${data.created_id}` : `Open Idea #${data.created_id}`,
+      id === 0 ? data.created_id : id, id === 0 ? null : data.created_id, 'chat-result');
+    result.addEventListener('click', event => {
+      if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && !cards.has(data.created_id)) refreshBoard();
+    });
+    panel.append(el('p', 'chat-receipt', 'Created: ', result));
+  }
+  const disabled = Boolean(pending || error);
+  const textarea = el('textarea');
+  textarea.rows = 3;
+  textarea.value = session.draft;
+  textarea.disabled = Boolean(pending);
+  const send = el('button', 'button primary', 'Send message');
+  send.type = 'submit';
+  const messageError = live('p', 'chat-validation');
+  const messageReady = () => !disabled && session.draft.trim() &&
+    !chatInputError(session.draft, 8192) && !uncertain?.messages.has(session.draft.trim());
+  const updateSend = () => {
+    messageError.textContent = chatInputError(session.draft, 8192);
+    send.disabled = !messageReady();
+  };
+  updateSend();
+  textarea.addEventListener('input', () => { session.draft = textarea.value; updateSend(); });
+  const proposal = discussionOnly ? null : data.proposal;
+  const form = el('form', 'chat-composer', editControl('Message', textarea,
+    proposal ? 'Sending another message replaces this proposal.' : 'Up to 8192 UTF-8 bytes.'), messageError, send);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (messageReady()) runBoardChat(session, 'send', { message: session.draft.trim(), version: data.version });
+  });
+  panel.append(form);
+  if (proposal) {
+    const project = proposal.kind === 'project';
+    const title = el('h3', 'chat-review-title', project ? 'Review proposed paused project' : 'Review proposed child Idea');
+    title.tabIndex = -1;
+    const name = el('input');
+    name.type = 'text';
+    name.value = session.attribution;
+    name.disabled = Boolean(pending);
+    const confirm = button(project ? 'Confirm and create paused project' : 'Confirm and add Idea', () => {
+      if (!confirm.disabled) runBoardChat(session, 'confirm', { version: data.version, actor: session.attribution.trim() });
+    }, 'primary');
+    const actorError = live('p', 'chat-validation');
+    const updateConfirm = () => {
+      const issue = chatInputError(session.attribution, 128);
+      actorError.textContent = issue;
+      confirm.disabled = disabled || !session.attribution.trim() || Boolean(issue || uncertain);
+    };
+    updateConfirm();
+    name.addEventListener('input', () => { session.attribution = name.value; updateConfirm(); });
+    panel.append(el('div', 'chat-proposal', title, el('p', 'subtle', project ? 'Creates a new paused board at Top level.' : `Adds to Ideas under #${id}.`),
+      el('h4', 'prose', proposal.title), el('p', 'prose', proposal.description || '(No description)'),
+      el('h4', '', 'Acceptance checks'), proposal.acceptance_checks.length ? el('ol', 'acceptance',
+        ...proposal.acceptance_checks.map(check => el('li', 'prose', check))) : el('p', 'subtle', 'No acceptance checks.'),
+      editControl('Confirming actor', name, 'Name to record with this change (up to 128 UTF-8 bytes).'), actorError, confirm));
+  }
+  if (hadFocus && focusSelector) (panel.querySelector(focusSelector) ?? heading).focus();
 }
 
 function inspector({ project, selectedId, selected: card }) {
@@ -1030,6 +1251,7 @@ function boot() {
       snapshot = undefined;
       cards.clear();
       drafts.clear();
+      resetBoardChat();
       actor = '';
       readOnly = false;
       lastRoute = undefined;
@@ -1040,4 +1262,138 @@ function boot() {
   });
   refreshBoard();
 }
-document.addEventListener('DOMContentLoaded', boot, { once: true });
+// Store only the nonextractable signing key and public material in IndexedDB.
+// Do not fall back to exportable keys, cookies, localStorage, or URL credentials.
+const proofDomain = 'pandaemon.web.proof.v1:';
+const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+const authPost = async (name, payload) => readResponse(await webFetch(`/api/auth/${name}`, 'POST', payload));
+
+function setHostedToken(value) {
+  token = value;
+  try {
+    if (value) sessionStorage.setItem(hostedTokenKey, value);
+    else sessionStorage.removeItem(hostedTokenKey);
+  } catch { /* Session remains memory-only if storage is unavailable. */ }
+}
+
+function openDeviceDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('pandaemon.web.devices', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('devices');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(new Error('Browser device storage is unavailable.'));
+    request.onblocked = () => reject(new Error('Close other Pandaemon tabs, then retry.'));
+  });
+}
+
+async function deviceTransaction(candidate) {
+  const db = await openDeviceDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      // Read and insert in one transaction so concurrent tabs keep the same key.
+      const tx = db.transaction('devices', candidate ? 'readwrite' : 'readonly');
+      const store = tx.objectStore('devices');
+      const read = store.get('default');
+      let device;
+      read.onsuccess = () => {
+        device = read.result;
+        if (!device && candidate) {
+          store.add(candidate, 'default');
+          device = candidate;
+        }
+      };
+      tx.oncomplete = () => resolve(device);
+      tx.onabort = () => reject(new Error('Browser could not save or read its device key.'));
+    });
+  } finally { db.close(); }
+}
+
+async function pairingDevice() {
+  const existing = await deviceTransaction();
+  if (existing) return existing;
+  const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const publicKey = await crypto.subtle.exportKey('raw', keys.publicKey);
+  return deviceTransaction({
+    id: hex(await crypto.subtle.digest('SHA-256', publicKey)),
+    publicKey: hex(publicKey), privateKey: keys.privateKey,
+  });
+}
+
+async function finishHosted(device, challenge) {
+  if (!/^[0-9a-f]{64}$/.test(challenge?.challenge)) throw new Error('Invalid browser challenge.');
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, device.privateKey,
+    new TextEncoder().encode(proofDomain + challenge.challenge));
+  const response = await authPost('finish', { challenge: challenge.challenge, signature: hex(signature) });
+  if (!/^[0-9a-f]{64}$/.test(response?.token)) throw new Error('Invalid browser session response.');
+  setHostedToken(response.token);
+}
+
+async function resumeHosted() {
+  const device = await deviceTransaction();
+  if (!device) throw new ApiError('Browser is not enrolled.', 401);
+  await finishHosted(device, await authPost('start', { device: device.id }));
+}
+
+async function recoverHosted() {
+  if (!hostedRenewal) hostedRenewal = resumeHosted().finally(() => { hostedRenewal = undefined; });
+  try { await hostedRenewal; }
+  catch (error) {
+    // A revoked device must go back through the explicit pairing screen. Discard
+    // board data from this tab rather than keeping it visible under that screen.
+    if (unauthorized(error)) location.reload();
+    throw error;
+  }
+}
+
+async function startWeb() {
+  if (!hosted || token) { boot(); return; }
+  const message = live('p', 'notice', 'Checking for a remembered browser…');
+  const code = el('p', '');
+  const start = button('Get pairing code', begin);
+  const approve = button('Show macOS approval', confirm);
+  const reconnect = button('Check remembered browser', connect);
+  const actions = el('p', '');
+  const dialog = el('dialog', '', el('h2', '', 'Connect to Pandaemon'), message, code, actions);
+  dialog.setAttribute('aria-label', 'Connect to Pandaemon');
+  dialog.addEventListener('cancel', event => event.preventDefault());
+  document.body.append(dialog);
+  dialog.showModal();
+  let pending, device;
+
+  function controls(stage, text) {
+    actions.replaceChildren(...(stage === 'ready' ? [start, ' ', reconnect] : stage === 'confirm' ? [approve] : []));
+    if (stage !== 'confirm' && stage !== 'waiting') code.replaceChildren();
+    message.textContent = text;
+  }
+  function connected() { dialog.close(); dialog.remove(); boot(); }
+  async function connect() {
+    pending = undefined;
+    controls('busy', 'Checking for a remembered browser…');
+    try { await resumeHosted(); connected(); }
+    catch (error) {
+      controls('ready', unauthorized(error) ? 'This browser is not enrolled. Pair it using macOS approval.' : error.message);
+    }
+  }
+  async function begin() {
+    pending = undefined;
+    controls('busy', 'Preparing a browser pairing code…');
+    try {
+      device = await pairingDevice();
+      pending = await authPost('start', { device: device.id, public_key: device.publicKey });
+      if (!/^[0-9A-F]{5}-[0-9A-F]{5}$/.test(pending?.code)) throw new Error('Invalid browser pairing code.');
+      code.replaceChildren(el('strong', '', pending.code));
+      controls('confirm', 'Open the macOS approval dialog. Approve only if the code matches exactly.');
+    } catch (error) { controls('ready', error.message); }
+  }
+  async function confirm() {
+    if (!pending) return;
+    const request = pending;
+    pending = undefined;
+    controls('waiting', 'Waiting for macOS approval. Deny any dialog with a different code.');
+    try { await finishHosted(device, request); connected(); }
+    catch (error) { controls('ready', error.message); }
+  }
+  await connect();
+}
+
+document.addEventListener('DOMContentLoaded', startWeb, { once: true });

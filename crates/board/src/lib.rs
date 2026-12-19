@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+pub mod board_chat;
 pub mod spec_cards;
 pub mod spec_proposal;
 
@@ -333,44 +334,10 @@ impl Board {
         patch: &ContentPatch,
         a: &Attribution,
     ) -> Result<Card> {
-        ensure!(
-            !title.trim().is_empty() && !a.actor.trim().is_empty(),
-            "title and actor are required"
-        );
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(parent) = parent_id {
-            get_card(&tx, parent)?;
-            ensure!(
-                !spec_cards::is_operation(&tx, parent)?,
-                "spec operation cards cannot have children"
-            );
-        } else if pause == Pause::Paused {
-            // The operator create path checks for duplicates under the same
-            // write lock as the insert and initial revision.
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cards WHERE parent_id IS NULL AND title = ?1)",
-                [title],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !exists,
-                "a top-level project with this title already exists"
-            );
-        }
-        tx.execute(
-            "INSERT INTO cards(parent_id,title,column_name,pause,revision) VALUES(?1,?2,?3,?4,1)",
-            params![parent_id, title, column.as_str(), pause.as_str()],
-        )?;
-        let card = get_card(&tx, tx.last_insert_rowid())?;
-        validate_graph(&tx)?;
-        let mut content = CardContent::default();
-        patch.apply(&mut content);
-        if content != CardContent::default() {
-            write_content(&tx, card.id, &content)?;
-        }
-        save_revision(&tx, &card, a)?;
+        let card = create_in(&tx, parent_id, title, column, pause, patch, a)?;
         tx.commit()?;
         Ok(card)
     }
@@ -1180,6 +1147,7 @@ fn initialize_schema(conn: &mut Connection) -> Result<()> {
         ensure!(actual == current, "incompatible board schema");
     }
     spec_cards::initialize_schema(&tx)?;
+    board_chat::validate_schema(&tx)?;
     if version == 0 {
         tx.pragma_update(None, "user_version", STORAGE_SCHEMA_VERSION)?;
     }
@@ -1367,6 +1335,66 @@ fn get_card(conn: &Connection, id: Id) -> Result<Card> {
         revision,
     })
 }
+#[derive(Debug)]
+enum CreateConflict {
+    SpecParent,
+    DuplicateProject,
+}
+
+impl std::fmt::Display for CreateConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SpecParent => "spec operation cards cannot have children",
+            Self::DuplicateProject => "a top-level project with this title already exists",
+        })
+    }
+}
+impl std::error::Error for CreateConflict {}
+
+fn create_in(
+    tx: &Transaction<'_>,
+    parent_id: Option<Id>,
+    title: &str,
+    column: Column,
+    pause: Pause,
+    patch: &ContentPatch,
+    a: &Attribution,
+) -> Result<Card> {
+    ensure!(
+        !title.trim().is_empty() && !a.actor.trim().is_empty(),
+        "title and actor are required"
+    );
+    if let Some(parent) = parent_id {
+        get_card(tx, parent)?;
+        if spec_cards::is_operation(tx, parent)? {
+            return Err(CreateConflict::SpecParent.into());
+        }
+    } else if pause == Pause::Paused {
+        // Check under the same write lock as the insert and initial revision.
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE parent_id IS NULL AND title = ?1)",
+            [title],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(CreateConflict::DuplicateProject.into());
+        }
+    }
+    tx.execute(
+        "INSERT INTO cards(parent_id,title,column_name,pause,revision) VALUES(?1,?2,?3,?4,1)",
+        params![parent_id, title, column.as_str(), pause.as_str()],
+    )?;
+    let card = get_card(tx, tx.last_insert_rowid())?;
+    validate_graph(tx)?;
+    let mut content = CardContent::default();
+    patch.apply(&mut content);
+    if content != CardContent::default() {
+        write_content(tx, card.id, &content)?;
+    }
+    save_revision(tx, &card, a)?;
+    Ok(card)
+}
+
 fn save_revision(tx: &Transaction<'_>, card: &Card, a: &Attribution) -> Result<()> {
     tx.execute("INSERT INTO card_history(card_id,revision,snapshot,actor,reason,origin) VALUES(?1,?2,?3,?4,?5,?6)",params![card.id,card.revision,serde_json::to_string(card)?,a.actor,a.reason,a.origin])?;
     tx.execute("INSERT INTO dependency_history(card_id,revision,target_id,kind,name) SELECT card_id,?1,target_id,kind,name FROM dependencies WHERE card_id=?2",params![card.revision,card.id])?;
