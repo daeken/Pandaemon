@@ -364,6 +364,9 @@ enum Route {
     HostedAuth(&'static str),
     History(i64),
     Add,
+    Move(i64),
+    Work(i64),
+    StartWork(i64),
     Patch(i64),
     SpecPrepare,
     SpecRead(i64),
@@ -394,8 +397,18 @@ impl Route {
                     } else {
                         Self::ConfirmChat(scope)
                     }
-                } else if let Some(id) = path.strip_prefix("/api/cards/").and_then(card_id) {
-                    Self::Patch(id)
+                } else if let Some(path) = path.strip_prefix("/api/cards/") {
+                    let (id, action) = path
+                        .split_once('/')
+                        .map_or((path, None), |(id, a)| (id, Some(a)));
+                    let missing = Failure(404, "route not found");
+                    let id = card_id(id).ok_or(missing)?;
+                    match action {
+                        None => Self::Patch(id),
+                        Some("move") => Self::Move(id),
+                        Some("work") => Self::Work(id),
+                        _ => return Err(missing),
+                    }
                 } else if let Some(path) = path.strip_prefix("/api/spec-operations/") {
                     let not_found = Failure(404, "route not found");
                     if let Some(id) = path.strip_suffix("/approve") {
@@ -414,6 +427,7 @@ impl Route {
         match self {
             Self::Add | Self::SpecPrepare | Self::SpecApprove(_) => "POST",
             Self::HostedAuth(_) | Self::SendChat(_) | Self::ConfirmChat(_) => "POST",
+            Self::Move(_) | Self::StartWork(_) => "POST",
             Self::Patch(_) => "PATCH",
             _ => "GET",
         }
@@ -473,6 +487,7 @@ impl Client {
         let head = Head::parse(&bytes[..end])?;
         let origin = head.get("origin");
         let route = match (self.0.route(&head)?, head.method) {
+            (Route::Work(id), "POST") => Route::StartWork(id),
             (Route::Chat(scope), "POST") => Route::SendChat(scope),
             (route, _) => route,
         };
@@ -532,6 +547,7 @@ impl Client {
                 200,
                 local::board(&self.0.home, Request::Board).map_err(|e| board_error(e, None))?,
             ),
+            Route::Work(id) => Response::json(200, self.card_action(id, json!({"action":"read"}))?),
             Route::Chat(scope) => Response::json(200, self.chat_read(scope)?),
             Route::History(id) => Response::json(
                 200,
@@ -558,6 +574,22 @@ impl Client {
         // Construct only allowlisted payloads; never forward caller-controlled
         // operation names, pause/column edits, or session credentials.
         let (code, id, payload) = match route {
+            Route::Move(id) => {
+                let MoveCard {
+                    revision,
+                    actor,
+                    column,
+                } = decode(body)?;
+                validate(None, &actor)?;
+                return Ok(Response::json(
+                    200,
+                    self.card_action(
+                        id,
+                        json!({"action":"move","revision":revision,"actor":actor,"column":column}),
+                    )?,
+                ));
+            }
+            Route::StartWork(id) => return self.start_work(id, decode(body)?),
             Route::SendChat(scope) => return self.chat_send(scope, decode(body)?),
             Route::ConfirmChat(scope) => {
                 let confirm: ChatConfirmation = decode(body)?;
@@ -697,6 +729,24 @@ struct ChatConfirmation {
     actor: String,
 }
 
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveCard {
+    revision: i64,
+    actor: String,
+    column: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartWork {
+    revision: i64,
+    actor: String,
+    allow_paused: bool,
+}
+
 const CHAT_UNAVAILABLE: Failure = Failure(
     503,
     "Conversation unavailable. Refresh before retrying; the last change may already be saved.",
@@ -707,6 +757,82 @@ const CHAT_STALE: Failure = Failure(
 );
 
 impl Client {
+    fn card_action(&self, id: i64, mut payload: Value) -> Http<Value> {
+        payload["op"] = json!("card-action-v1");
+        payload["id"] = json!(id);
+        let reply = local::board(&self.0.home, Request::Agent(payload)).map_err(|_| UNAVAILABLE)?;
+        if let Some(code) = reply["error"]["code"].as_str() {
+            return Err(match code {
+                "invalid_input" => Failure(400, "Check card action details."),
+                "not_found" => Failure(404, "Card not found."),
+                "forbidden" | "protected_card" => Failure(403, "This card is managed separately."),
+                "invalid_column" => Failure(400, "That move isn't available for this card."),
+                "active_attempt" | "active_lease" => Failure(
+                    409,
+                    "Work is already in progress. Refresh to see its status.",
+                ),
+                "dependencies" => Failure(409, "Resolve this card’s dependencies first."),
+                "invalid_attempt" => Failure(
+                    409,
+                    "The work reservation changed or expired. Refresh before retrying.",
+                ),
+                "paused" => Failure(409, "Check the project and card pause settings."),
+                "stale_revision" | "conflict" => {
+                    Failure(409, "Card changed. Refresh before acting.")
+                }
+                _ => UNAVAILABLE,
+            });
+        }
+        if reply["card"]["id"] != id || reply.get("attempt").is_none() {
+            return Err(UNAVAILABLE);
+        }
+        Ok(reply)
+    }
+
+    fn start_work(&self, id: i64, data: StartWork) -> Http<Response> {
+        let StartWork {
+            revision,
+            actor,
+            allow_paused,
+        } = data;
+        validate(None, &actor)?;
+        let _guard = TURN
+            .try_lock()
+            .map_err(|_| Failure(409, "Another agent is working. Wait for it to finish."))?;
+        let begin = self.card_action(id, json!({"action":"begin", "revision":revision, "actor":actor, "allow_paused":allow_paused}))?;
+        let attempt = &begin["attempt"];
+        let reserved = attempt["reserved_revision"].as_i64().ok_or(UNAVAILABLE)?;
+        let attempt_id = attempt["id"].as_i64().ok_or(UNAVAILABLE)?;
+        if attempt["status"] != "running"
+            || attempt["card_id"] != id
+            || attempt["base_revision"] != revision
+            || begin["card"]["revision"] != reserved
+        {
+            return Err(UNAVAILABLE);
+        }
+        // Only the single writer can reserve a card. Never spend a provider turn
+        // on an ambiguous reservation or allow the model to supply routing fields.
+        let mut completion =
+            json!({"id":id,"actor":actor,"revision":reserved,"attempt_id":attempt_id});
+        match pandaemon::card_work::run(&self.0.home, &begin["card"]) {
+            Ok(output) => {
+                completion["action"] = json!("finish");
+                for key in ["summary", "children", "blocked"] {
+                    completion[key] = output[key].clone();
+                }
+                Ok(Response::json(200, self.card_action(id, completion)?))
+            }
+            Err(_) => {
+                completion["action"] = json!("interrupt");
+                self.card_action(id, completion)?;
+                Err(Failure(
+                    503,
+                    "The agent couldn't produce a usable result. Check OpenAI sign-in and refresh before trying again.",
+                ))
+            }
+        }
+    }
+
     fn chat(&self, scope: i64, mut payload: Value) -> Http<Value> {
         payload["op"] = json!("board-chat-v1");
         payload["scope"] = json!(scope);
@@ -751,7 +877,7 @@ impl Client {
         }
         // Keep provider calls off the single writer. Bound concurrent subscription use
         // and leave web capacity for reads even when a model takes a long time.
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         let _guard = TURN.try_lock().map_err(|_| {
             Failure(
                 409,
@@ -763,15 +889,23 @@ impl Client {
             return Err(CHAT_STALE);
         }
         let board = local::board(&self.0.home, Request::Board).map_err(|_| CHAT_UNAVAILABLE)?;
-        let (assistant, proposal) =
-            pandaemon::board_chat::answer(&self.0.home, scope, &board, &history, &turn.message)
-                .map_err(|_| {
-                    Failure(
-                        503,
-                        "No reply saved. Check OpenAI sign-in in Pandaemon Settings and try again.",
-                    )
-                })?;
-        let reply = self.chat(scope, json!({"action":"append", "version":turn.version, "user":turn.message, "assistant":assistant, "proposal":proposal}))?;
+        let (assistant, proposal, work_target) = pandaemon::board_chat::answer_with_action(
+            &self.0.home,
+            scope,
+            &board,
+            &history,
+            &turn.message,
+        )
+        .map_err(|_| {
+            Failure(
+                503,
+                "No reply saved. Check OpenAI sign-in in Pandaemon Settings and try again.",
+            )
+        })?;
+        let mut reply = self.chat(scope, json!({"action":"append", "version":turn.version, "user":turn.message, "assistant":assistant, "proposal":proposal}))?;
+        if let Some(target) = work_target {
+            reply["work_target"] = target;
+        }
         Ok(Response::json(200, reply))
     }
 }

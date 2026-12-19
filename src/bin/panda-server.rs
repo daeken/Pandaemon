@@ -21,6 +21,8 @@ use std::{
 
 #[path = "panda_server/board_chat_rpc.rs"]
 mod board_chat_rpc;
+#[path = "panda_server/card_action_rpc.rs"]
+mod card_action_rpc;
 #[path = "panda_server/spec_rpc.rs"]
 mod spec_rpc;
 #[path = "panda_spec_wire/mod.rs"]
@@ -629,6 +631,9 @@ impl Server {
                     scheduler_stop::before_board(&self.scheduler)?;
                 }
                 let now = now_seconds()?;
+                if self.admitted && !self.rehearse {
+                    self.board.recover_card_actions(now)?;
+                }
                 let pairs = self.board.cards_with_content()?;
                 let all: Vec<_> = pairs.iter().map(|(card, _)| card.clone()).collect();
                 let content: HashMap<_, _> = pairs
@@ -703,6 +708,14 @@ impl Server {
                 Ok(Reply::Card(pandaemon::runtime::bootstrap(&mut self.board)?))
             }
             Request::Agent(payload) => {
+                if payload["op"] == panda_board::card_action::OP {
+                    return Ok(Reply::Card(card_action_rpc::run(
+                        &mut self.board,
+                        self.admitted && !self.rehearse,
+                        payload,
+                        now_seconds()?,
+                    )));
+                }
                 if payload["op"] == BOARD_CHAT_OP {
                     return Ok(Reply::Card(board_chat_rpc::run(
                         &mut self.board,

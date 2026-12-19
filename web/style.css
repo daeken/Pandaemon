@@ -164,6 +164,22 @@ fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .chat-composer .field, .chat-proposal .field { width: min(42rem, 100%); }
 .chat-proposal, .chat-receipt { padding: .75rem; background: var(--canvas); border: 1px solid var(--border); border-radius: 8px; }
 .chat-proposal h4, .chat-proposal .acceptance { margin: 0; }
+.card-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .35rem; }
+.tile > .card-actions { margin-top: .55rem; }
+.tile .card-actions .button { min-height: 2rem; padding: .27rem .48rem; font-size: .75rem; }
+.move-menu { min-width: 0; }
+.move-menu > summary::after { content: ''; border-inline: .27em solid transparent; border-top: .32em solid currentColor; margin-inline-start: .45em; }
+.move-menu[open] > summary::after { transform: rotate(180deg); }
+.move-choices { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .35rem; }
+.tile[draggable="true"] { cursor: grab; }
+.tile[draggable="true"]:active { cursor: grabbing; }
+.lane.drop-target { outline: 1px dashed var(--ring); outline-offset: -3px; }
+.lane.drop-active { background: var(--surface); outline: 3px solid var(--ring); outline-offset: -3px; }
+.action-body > * + *, .work-result > * + * { margin-top: .65rem; }
+.action-state:empty { display: none; }
+.action-override { display: flex; align-items: flex-start; gap: .45rem; }
+.action-override input { margin: .23em 0 0; }
+.work-result { border: 1px solid var(--border); border-radius: 8px; padding: .65rem .8rem; background: var(--canvas); }
 @media (max-width: 650px) {
   .shell { display: block; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding: .65rem 1rem; }

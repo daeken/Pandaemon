@@ -166,6 +166,41 @@ impl HttpResponse {
 }
 
 #[test]
+fn web_card_actions_are_versioned_and_never_dispatch_on_move() {
+    let h = Harness::new(350);
+    h.confirmed(&h.server, "web-action-fixture");
+    let project = h.ok(&[
+        "project",
+        "create",
+        "--title",
+        "Stationery",
+        "--actor",
+        "Fixture",
+    ]);
+    let web = Web::launch(&h);
+    let add = json!({"parent":project["id"],"title":"Design a calendar","actor":"Fixture","column":"ideas"});
+    let id = web.write("POST", "/api/cards", &add.to_string()).json(201)["id"]
+        .as_i64()
+        .unwrap();
+    let work = format!("/api/cards/{id}/work");
+    let path = format!("/api/cards/{id}/move");
+    let movement = json!({"revision":1,"actor":"Fixture","column":"backlog"}).to_string();
+    let moved = web.write("POST", &path, &movement).json(200);
+    assert_eq!(moved["card"]["revision"], 2);
+    assert_eq!(moved["attempt"], Value::Null);
+    web.write("POST", &path, &movement).error(409);
+    for payload in [
+        json!({"revision":2,"actor":"Fixture"}),
+        json!({"revision":2,"actor":"Fixture","allow_paused":true,"action":"finish"}),
+    ] {
+        web.write("POST", &work, &payload.to_string()).error(400);
+    }
+    let denied = json!({"revision":2,"actor":"Fixture","allow_paused":false});
+    web.write("POST", &work, &denied.to_string()).error(409);
+    assert_eq!(web.get(&work).json(200), moved);
+}
+
+#[test]
 fn web_real_board_and_history_match_cli_with_revision_safe_mutations() {
     let h = Harness::new(350);
     h.confirmed(&h.server, "web-isolated-fixture");
