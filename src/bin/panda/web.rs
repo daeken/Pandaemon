@@ -54,7 +54,7 @@ pub(super) fn serve_hosted(home: &Path) -> Result<()> {
         "hosted web requires a macOS GUI session"
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, web_auth::PORT))
-        .context("bind hosted web listener at 127.0.0.1:7451")?;
+        .context("bind hosted web listener at 127.0.0.1:17451")?;
     let authority = listener.local_addr()?.to_string();
     let server = Arc::new(Server {
         home: home.to_owned(),
@@ -902,8 +902,8 @@ mod tests {
         let home = tempfile::tempdir()?;
         let mut server = Server {
             home: home.path().to_owned(),
-            authority: "127.0.0.1:7451".into(),
-            origin: "http://127.0.0.1:7451".into(),
+            authority: "127.0.0.1:17451".into(),
+            origin: "http://127.0.0.1:17451".into(),
             auth: Auth::Hosted(Hosted::open(home.path())?),
             clients: AtomicUsize::new(0),
         };
@@ -913,7 +913,7 @@ mod tests {
                 .map_err(|e| e.0)
         }
         assert!(matches!(
-            route(&server, "GET / HTTP/1.1\r\nHost: 127.0.0.1:7451\r\n\r\n"),
+            route(&server, "GET / HTTP/1.1\r\nHost: 127.0.0.1:17451\r\n\r\n"),
             Ok(Route::Index)
         ));
         for path in [
@@ -924,43 +924,43 @@ mod tests {
             "/api/auth/other",
         ] {
             let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: http://127.0.0.1:7451\r\nCookie: token=fake\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:17451\r\nOrigin: http://127.0.0.1:17451\r\nCookie: token=fake\r\n\r\n"
             );
             assert!(matches!(route(&server, &req), Err(401)));
         }
         for origin in [
-            "http://localhost:7451",
+            "http://localhost:17451",
             "http://127.0.0.1:7450",
-            "http://127.0.0.1:7451/",
+            "http://127.0.0.1:17451/",
             "null",
         ] {
             let req = format!(
-                "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: {origin}\r\n\r\n"
+                "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:17451\r\nOrigin: {origin}\r\n\r\n"
             );
             assert!(matches!(route(&server, &req), Err(403)));
         }
         assert!(matches!(
             route(
                 &server,
-                "POST /api/auth/finish HTTP/1.1\r\nHost: 127.0.0.1:7451\r\n\r\n"
+                "POST /api/auth/finish HTTP/1.1\r\nHost: 127.0.0.1:17451\r\n\r\n"
             ),
             Err(403)
         ));
         assert!(matches!(
             route(
                 &server,
-                "POST /api/auth/start HTTP/1.1\r\nHost: localhost:7451\r\nOrigin: http://127.0.0.1:7451\r\n\r\n"
+                "POST /api/auth/start HTTP/1.1\r\nHost: localhost:17451\r\nOrigin: http://127.0.0.1:17451\r\n\r\n"
             ),
             Err(403)
         ));
-        let start = "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nOrigin: http://127.0.0.1:7451\r\n\r\n";
+        let start = "POST /api/auth/start HTTP/1.1\r\nHost: 127.0.0.1:17451\r\nOrigin: http://127.0.0.1:17451\r\n\r\n";
         assert_eq!(route(&server, start).unwrap().method(), "POST");
         server.auth = Auth::Ephemeral("Bearer original".into());
         assert!(matches!(route(&server, start), Err(401)));
         assert!(matches!(
             route(
                 &server,
-                "GET /api/board HTTP/1.1\r\nHost: 127.0.0.1:7451\r\nAuthorization: Bearer original\r\n\r\n"
+                "GET /api/board HTTP/1.1\r\nHost: 127.0.0.1:17451\r\nAuthorization: Bearer original\r\n\r\n"
             ),
             Ok(Route::Board)
         ));

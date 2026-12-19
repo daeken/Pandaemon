@@ -6,7 +6,7 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 unset CDPATH
 
 LABEL=local.pandaemon.web
-URL=http://127.0.0.1:7451/
+URL=http://127.0.0.1:17451/
 fail() { printf 'Pandaemon web: %s\n' "$*" >&2; exit 1; }
 usage() {
   printf 'Usage: %s {install|status|restart|disable|rollback} --home PATH [--dry-run (install only)]\n' "$0"
@@ -135,8 +135,8 @@ listening() {
   pid=$(printf '%s\n' "$job_info" | awk '$1 == "pid" && $2 == "=" && NF == 3 { print $3 }')
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
   # Match the managed process, not an unrelated response from the same port.
-  /usr/sbin/lsof -nP -a -p "$pid" -iTCP:7451 -sTCP:LISTEN -Fn 2>/dev/null |
-    awk '/^n/ { if ($0 == "n127.0.0.1:7451") ok=1; else bad=1 } END { exit !(ok && !bad) }'
+  /usr/sbin/lsof -nP -a -p "$pid" -iTCP:17451 -sTCP:LISTEN -Fn 2>/dev/null |
+    awk '/^n/ { if ($0 == "n127.0.0.1:17451") ok=1; else bad=1 } END { exit !(ok && !bad) }'
 }
 wait_for_listener() {
   local attempts=0
@@ -180,16 +180,16 @@ case "$ACTION" in
   restart)
     [ "$was_loaded" = yes ] || fail 'Hosted web is not loaded; use install to enable it.'
     ctl kickstart -k "$JOB" >/dev/null 2>&1 || fail 'Could not restart hosted web.'
-    wait_for_listener || fail 'Restarted job did not listen on 127.0.0.1:7451; see docs/web-service.md.'
+    wait_for_listener || fail 'Restarted job did not listen on 127.0.0.1:17451; see docs/web-service.md.'
     printf '%s\n' "$URL"
     ;;
   install)
     if [ "$was_loaded" = yes ]; then
       ctl enable "$JOB" >/dev/null 2>&1 || fail 'Could not enable login startup.'
-      wait_for_listener || fail 'Existing job is not listening on 127.0.0.1:7451; see docs/web-service.md.'
+      wait_for_listener || fail 'Existing job is not listening on 127.0.0.1:17451; see docs/web-service.md.'
     else
-      if /usr/sbin/lsof -nP -iTCP:7451 -sTCP:LISTEN -t >/dev/null 2>&1; then
-        fail 'TCP port 7451 is occupied. Stop the other listener yourself before installing.'
+      if /usr/sbin/lsof -nP -iTCP:17451 -sTCP:LISTEN -t >/dev/null 2>&1; then
+        fail 'TCP port 17451 is occupied. Stop the other listener yourself before installing.'
       fi
       new=no
       if [ "$installed" = no ]; then

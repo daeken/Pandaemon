@@ -1,7 +1,7 @@
 # Hosted web on macOS
 
 The `local.pandaemon.web` user LaunchAgent serves the browser UI at
-[http://127.0.0.1:7451/](http://127.0.0.1:7451/). It runs the existing
+[http://127.0.0.1:17451/](http://127.0.0.1:17451/). It runs the existing
 `bin/panda --home HOME web --hosted` against the **same Pandaemon home** as the
 native app. It does not initialize a home, start a board server, install a CLI,
 or change the supervisor, worker, or release state. The old foreground
@@ -13,7 +13,7 @@ Run these commands yourself from the checkout as the logged-in macOS user, not
 with `sudo` or an overridden account `HOME`. Set `SHARED_HOME` to the existing
 supervised home, preferably its canonical absolute path. It must already contain
 a compatible installed `bin/panda`, `clients/`, and `journal.json`. Check that
-port 7451 is free before first install; the installer does not stop another
+port 17451 is free before first install; the installer does not stop another
 listener or choose an alternate port.
 
 ```sh
@@ -65,7 +65,7 @@ have access. Do not publish pairing material or expose the port via a proxy,
 tunnel, or port forward.
 
 Loopback HTTP authenticates the browser to the service, **not the service to the
-browser**. If another local process takes port 7451 while the agent is down, a
+browser**. If another local process takes port 17451 while the agent is down, a
 remembered browser origin cannot distinguish that process from Pandaemon.
 Check `status` before opening the URL, close web tabs before disabling the
 agent, and do not trust the page if the managed listener is down. The status

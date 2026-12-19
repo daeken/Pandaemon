@@ -28,7 +28,7 @@ Questions start a separate evidence thread. The current client retrieves linked 
 
 ### Open the board in a browser
 
-On a Mac with the [web LaunchAgent](docs/web-service.md) installed, bookmark **http://127.0.0.1:7451/**. Pair your browser once by comparing the code on the page with the macOS prompt. Only approve a matching request you just started. This is a local operator interface: a paired browser can use **every** project, not just the current one.
+On a Mac with the [web LaunchAgent](docs/web-service.md) installed, bookmark **http://127.0.0.1:17451/**. Pair your browser once by comparing the code on the page with the macOS prompt. Only approve a matching request you just started. This is a local operator interface: a paired browser can use **every** project, not just the current one.
 
 For a temporary session instead, launch the browser client from this checkout:
 

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const PORT: u16 = 7451;
+pub(super) const PORT: u16 = 17451;
 pub(super) const START: &str = "/api/auth/start";
 pub(super) const FINISH: &str = "/api/auth/finish";
 const DOMAIN: &str = "pandaemon.web.proof.v1:";

@@ -94,7 +94,7 @@ enum Action {
     Project(ProjectAction),
     /// Serve a private, loopback-only board and card editor until stopped.
     Web {
-        /// Serve the stable macOS LaunchAgent endpoint at http://127.0.0.1:7451/.
+        /// Serve the stable macOS LaunchAgent endpoint at http://127.0.0.1:17451/.
         #[arg(long, conflicts_with_all = ["list_devices", "revoke_device"])]
         hosted: bool,
         /// List remembered browser device IDs for this home, without starting a listener.
